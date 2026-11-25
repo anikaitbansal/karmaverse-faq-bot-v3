@@ -1,0 +1,43 @@
+services:
+  backend:
+    build: .
+    container_name: karmaverse-backend
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - .:/app
+      - embedding_cache:/model-cache
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+    depends_on:
+      - qdrant
+
+  frontend:
+    build: .
+    container_name: karmaverse-frontend
+    command: streamlit run frontend/app.py --server.address=0.0.0.0 --server.port=8501
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      - .:/app
+    environment:
+      API_URL: http://backend:8000
+      KARMAVERSE_WEB_URL: https://karmaverse.earth
+    depends_on:
+      - backend
+
+  qdrant:
+    image: qdrant/qdrant:v1.19.2
+    container_name: karmaverse-qdrant
+    ports:
+      - "127.0.0.1:6333:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  qdrant_storage:
+  embedding_cache:

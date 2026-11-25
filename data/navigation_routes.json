@@ -1,0 +1,26 @@
+{
+    "wallet": {
+        "label": "Open Wallet",
+        "url": "/Wallet"
+    },
+    "schedule_pickup": {
+        "label": "Schedule Pickup",
+        "url": "/SchedulePickup"
+    },
+    "my_pickups": {
+        "label": "View My Pickups",
+        "url": "/Orders"
+    },
+    "store": {
+        "label": "Open KarmaCoin Store",
+        "url": "/Store"
+    },
+    "daily_quiz": {
+        "label": "Play Daily Quiz",
+        "url": "/Quiz"
+    },
+    "refer_friends": {
+        "label": "Refer a Friend",
+        "url": "/Referral"
+    }
+}
