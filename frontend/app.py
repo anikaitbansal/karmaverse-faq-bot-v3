@@ -1,7 +1,9 @@
 """KarmaVerse assistant frontend."""
 
 import base64
+import html
 import os
+import re
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -49,7 +51,7 @@ ROUTES = {
     ),
 }
 
-WELCOME = "Hi there! How can I help you today?"
+WELCOME = "Hi there! 👋 How can I help you today?"
 
 
 # ------------------------------------------------------------------
@@ -94,7 +96,7 @@ ASSISTANT_AVATAR = svg_uri(
       <path d="M18 29c0-23 28-23 28 0v19H18"
             fill="#5b3a26"/>
       <path d="M8 64c0-14 11-22 24-22s24 8 24 22"
-            fill="#0f766e"/>
+            fill="#15803d"/>
       <rect x="27" y="35" width="10" height="11"
             rx="3" fill="#c98f6a"/>
       <ellipse cx="32" cy="28" rx="10.5" ry="12"
@@ -150,6 +152,8 @@ for name, default in (
     ("document_changed", False),
     ("pending", None),
     ("toast", None),
+    ("ui_event", None),
+    ("ui_event_id", 0),
 ):
     if name not in st.session_state:
         st.session_state[name] = default
@@ -164,93 +168,118 @@ if "kv_dark_mode" not in st.session_state:
 # Theme
 # ------------------------------------------------------------------
 
-# Light mode: soft pastel solids taken from the accents on karmaverse.earth
-# (sky blue, lavender, pink, butter yellow). Dark mode: cool blue-slate
-# with icy cyan and periwinkle. Text on every coloured surface stays dark
-# (light mode) or light (dark mode) for readability.
+# Both modes use KarmaVerse green and the gold of the KarmaCoin.
+# Light mode: white page, deep green header with a gold edge, gold
+# button, green question bubbles; gold is darkened to amber wherever it
+# is used for text so it stays readable on white.
+# Dark mode: black page, black-to-green header with a gold edge, gold
+# button, labels and links.
+# Text on every coloured surface stays readable.
 LIGHT = {
-    "bg": "#f8fafc",
+    "bg": "#ffffff",
+    "page-bg": (
+        "radial-gradient(900px 420px at 0% 0%, rgba(34, 197, 94, 0.10), transparent 70%), "
+        "radial-gradient(900px 420px at 100% 0%, rgba(250, 204, 21, 0.14), transparent 70%), "
+        "#ffffff"
+    ),
     "panel": "#ffffff",
-    "panel-border": "#e0e7ff",
-    "text": "#1e293b",
+    "panel-border": "#e7ecd9",
+    "bot-edge": "#eab308",
+    "text": "#0f172a",
     "muted": "#64748b",
-    "accent": "#7c3aed",
-    "accent-ring": "rgba(56, 189, 248, 0.25)",
-    "shadow": "0 6px 18px rgba(30, 41, 59, 0.06)",
-    "header-bg": "linear-gradient(110deg, #e0f2fe 0%, #ede9fe 55%, #fce7f3 100%)",
-    "header-border": "#dbeafe",
-    "header-text": "#1e293b",
-    "header-sub": "#475569",
-    "pill-bg": "#ffffff",
-    "pill-text": "#1e293b",
-    "pill-border": "#bae6fd",
-    "newchat-bg": "#fbcfe8",
-    "newchat-hover": "#f9a8d4",
-    "newchat-text": "#831843",
-    "user": "#bae6fd",
-    "user-border": "#7dd3fc",
-    "user-text": "#0c4a6e",
-    "user-label": "#0369a1",
-    "bot-label": "#7c3aed",
-    "chip1-bg": "#bae6fd", "chip1-text": "#075985", "chip1-hover": "#7dd3fc",
-    "chip2-bg": "#fbcfe8", "chip2-text": "#9d174d", "chip2-hover": "#f9a8d4",
-    "chip3-bg": "#fde68a", "chip3-text": "#854d0e", "chip3-hover": "#fcd34d",
+    "accent": "#ca8a04",
+    "accent-ring": "rgba(234, 179, 8, 0.25)",
+    "shadow": "0 6px 20px rgba(22, 101, 52, 0.08)",
+    "header-bg": "linear-gradient(115deg, #052e16 0%, #14532d 50%, #16a34a 100%)",
+    "header-border": "rgba(234, 179, 8, 0.65)",
+    "header-text": "#ffffff",
+    "header-sub": "#fde68a",
+    "pill-bg": "rgba(250, 204, 21, 0.10)",
+    "pill-text": "#fef9c3",
+    "pill-border": "rgba(250, 204, 21, 0.45)",
+    "newchat-bg": "#facc15",
+    "newchat-hover": "#fde047",
+    "newchat-text": "#0a0a0a",
+    "user": "linear-gradient(135deg, #16a34a 0%, #15803d 100%)",
+    "user-border": "#15803d",
+    "user-text": "#ffffff",
+    "user-label": "#fef08a",
+    "bot-label": "#a16207",
+    "chip1-bg": "#dcfce7", "chip1-text": "#166534", "chip1-hover": "#bbf7d0",
+    "chip2-bg": "#facc15", "chip2-text": "#1a1a1a", "chip2-hover": "#fde047",
+    "chip3-bg": "#fef3c7", "chip3-text": "#854d0e", "chip3-hover": "#fde68a",
     "input": "#ffffff",
-    "input-border": "#bae6fd",
-    "input-focus": "#38bdf8",
-    "send-bg": "#7dd3fc",
-    "send-text": "#0c4a6e",
-    "send-disabled": "#e2e8f0",
+    "input-border": "#e5e7eb",
+    "input-focus": "#eab308",
+    "send-bg": "#facc15",
+    "send-text": "#0a0a0a",
+    "send-disabled": "#e5e7eb",
     "warning": "#fff7ed",
     "warning-border": "#fed7aa",
     "warning-text": "#9a3412",
-    "notice": "#f0f9ff",
+    "notice": "#fefce8",
+    "link": "#15803d",
+    "row-bg": "rgba(22, 163, 74, 0.05)",
+    "row-border": "rgba(22, 163, 74, 0.16)",
+    "row-value-bg": "#fef9c3",
+    "row-value-text": "#854d0e",
     "scheme": "light",
 }
 
 DARK = {
-    "bg": "#0b1324",
-    "panel": "#131f36",
-    "panel-border": "#1f3150",
-    "text": "#e2e8f0",
-    "muted": "#94a3b8",
-    "accent": "#67e8f9",
-    "accent-ring": "rgba(103, 232, 249, 0.22)",
-    "shadow": "0 6px 18px rgba(0, 0, 0, 0.35)",
-    "header-bg": "linear-gradient(110deg, #10213d 0%, #13294b 60%, #173556 100%)",
-    "header-border": "#1f3a5f",
-    "header-text": "#f1f5f9",
-    "header-sub": "#a5b4c8",
-    "pill-bg": "#1c2c4a",
-    "pill-text": "#e0f2fe",
-    "pill-border": "#2c4470",
-    "newchat-bg": "#a5f3fc",
-    "newchat-hover": "#cffafe",
-    "newchat-text": "#083344",
-    "user": "#1e3a5f",
-    "user-border": "#2b5584",
-    "user-text": "#e0f2fe",
-    "user-label": "#7dd3fc",
-    "bot-label": "#a5b4fc",
-    "chip1-bg": "#a5f3fc", "chip1-text": "#083344", "chip1-hover": "#cffafe",
-    "chip2-bg": "#c7d2fe", "chip2-text": "#1e1b4b", "chip2-hover": "#e0e7ff",
-    "chip3-bg": "#99f6e4", "chip3-text": "#042f2e", "chip3-hover": "#ccfbf1",
-    "input": "#101a2e",
-    "input-border": "#2c4470",
-    "input-focus": "#67e8f9",
-    "send-bg": "#a5f3fc",
-    "send-text": "#083344",
-    "send-disabled": "#1f3150",
+    "bg": "#050505",
+    "page-bg": (
+        "radial-gradient(900px 420px at 0% 0%, rgba(34, 197, 94, 0.12), transparent 70%), "
+        "radial-gradient(900px 420px at 100% 0%, rgba(250, 204, 21, 0.08), transparent 70%), "
+        "#050505"
+    ),
+    "panel": "#111111",
+    "panel-border": "#1f2a1f",
+    "bot-edge": "#facc15",
+    "text": "#f5f5f5",
+    "muted": "#a3a3a3",
+    "accent": "#facc15",
+    "accent-ring": "rgba(250, 204, 21, 0.22)",
+    "shadow": "0 6px 20px rgba(0, 0, 0, 0.55)",
+    "header-bg": "linear-gradient(115deg, #0a0a0a 0%, #0f2a17 55%, #166534 100%)",
+    "header-border": "rgba(250, 204, 21, 0.45)",
+    "header-text": "#ffffff",
+    "header-sub": "#fde68a",
+    "pill-bg": "rgba(250, 204, 21, 0.08)",
+    "pill-text": "#fef9c3",
+    "pill-border": "rgba(250, 204, 21, 0.40)",
+    "newchat-bg": "#facc15",
+    "newchat-hover": "#fde047",
+    "newchat-text": "#0a0a0a",
+    "user": "linear-gradient(135deg, #166534 0%, #14532d 100%)",
+    "user-border": "#22c55e",
+    "user-text": "#f0fdf4",
+    "user-label": "#bbf7d0",
+    "bot-label": "#facc15",
+    "chip1-bg": "#14532d", "chip1-text": "#bbf7d0", "chip1-hover": "#166534",
+    "chip2-bg": "#facc15", "chip2-text": "#1a1a1a", "chip2-hover": "#fde047",
+    "chip3-bg": "#3f3a10", "chip3-text": "#fef08a", "chip3-hover": "#524a14",
+    "input": "#0d0d0d",
+    "input-border": "#2e2e2e",
+    "input-focus": "#facc15",
+    "send-bg": "#facc15",
+    "send-text": "#0a0a0a",
+    "send-disabled": "#262626",
     "warning": "#2a1d10",
     "warning-border": "#7c4a1e",
     "warning-text": "#fdba74",
-    "notice": "#14243f",
+    "notice": "#14140a",
+    "link": "#facc15",
+    "row-bg": "rgba(255, 255, 255, 0.03)",
+    "row-border": "rgba(250, 204, 21, 0.16)",
+    "row-value-bg": "rgba(250, 204, 21, 0.14)",
+    "row-value-text": "#fde68a",
     "scheme": "dark",
 }
 
 LOGO_SVG = (
-    '<svg class="kv-logo" viewBox="0 0 48 48" aria-hidden="true">'
-    '<circle cx="24" cy="24" r="21.5" fill="#0f172a" stroke="#facc15"'
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
+    '<circle cx="24" cy="24" r="21.5" fill="#0a0a0a" stroke="#facc15"'
     ' stroke-width="3"/>'
     '<circle cx="24" cy="24" r="16.5" fill="none" stroke="#facc15"'
     ' stroke-opacity=".35" stroke-width="1"/>'
@@ -260,9 +289,23 @@ LOGO_SVG = (
     '</svg>'
 )
 
+# st.html removes inline <svg> tags, so the logo is shown as an image.
+LOGO_IMG = (
+    f'<img class="kv-logo" src="{svg_uri(LOGO_SVG)}" alt="" '
+    'aria-hidden="true">'
+)
+
 BASE_CSS = """
-html, body, .stApp {
+html, body {
     background: var(--kv-bg) !important;
+    color: var(--kv-text);
+    color-scheme: var(--kv-scheme);
+}
+
+/* Soft colour glows in the top corners so the page isn't flat. */
+.stApp {
+    background: var(--kv-page-bg) !important;
+    background-attachment: fixed !important;
     color: var(--kv-text);
     color-scheme: var(--kv-scheme);
 }
@@ -287,7 +330,9 @@ html, body, .stApp {
     padding-bottom: 1rem;
 }
 
-/* Header: navy to indigo, like the site's top bar */
+/* Header: deep green bar (light mode) or black-to-green bar (dark mode),
+   both with a gold edge. Brand on the left, controls on the right, both
+   vertically centred. */
 
 .st-key-kv_header {
     background: var(--kv-header-bg);
@@ -298,11 +343,46 @@ html, body, .stApp {
     box-shadow: var(--kv-shadow);
 }
 
+.st-key-kv_header {
+    align-items: center !important;
+    justify-content: space-between !important;
+}
+
+.st-key-kv_header [data-testid="stElementContainer"]:has(.kv-brand),
+.st-key-kv_header [data-testid="stHtml"]:has(.kv-brand) {
+    flex: 1 1 auto !important;
+    width: auto !important;
+    min-width: 0;
+    margin: 0 !important;
+    display: flex;
+    align-items: center;
+}
+
 .kv-brand {
     display: flex;
     align-items: center;
     gap: 12px;
     min-width: 0;
+    margin: 0;
+}
+
+.kv-brand-text {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-width: 0;
+}
+
+.st-key-kv_header_controls {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    margin-left: auto;
+    align-items: center !important;
+    justify-content: flex-end;
+}
+
+.st-key-kv_header_controls [data-testid="stElementContainer"] {
+    width: auto !important;
 }
 
 .kv-logo {
@@ -323,6 +403,7 @@ html, body, .stApp {
 .kv-brand-sub {
     color: var(--kv-header-sub);
     font-size: .83rem;
+    line-height: 1.3;
     margin-top: 2px;
 }
 
@@ -330,16 +411,28 @@ html, body, .stApp {
     margin: 0;
 }
 
-/* Dark mode switch: solid white pill so it reads clearly */
+/* Dark mode switch: see-through pill on the header */
 
 .st-key-kv_theme_pill {
     background: var(--kv-pill-bg);
     border: 1.5px solid var(--kv-pill-border);
     border-radius: 999px;
     padding: 6px 14px 6px 10px;
-    box-shadow: 0 2px 8px rgba(15, 23, 42, .06);
     width: auto !important;
     flex: 0 0 auto !important;
+    min-height: 42px;
+    display: flex;
+    align-items: center;
+}
+
+.st-key-kv_theme_pill [data-testid="stElementContainer"],
+.st-key-kv_theme_pill [data-testid="stCheckbox"],
+.st-key-kv_theme_pill label {
+    margin: 0 !important;
+}
+
+.st-key-kv_theme_pill label {
+    white-space: nowrap;
 }
 
 .st-key-kv_theme_pill label,
@@ -350,7 +443,7 @@ html, body, .stApp {
     font-size: .92rem !important;
 }
 
-/* New chat: light solid colour (pink in light mode, ice cyan in dark) */
+/* New chat: gold with black text in both modes */
 
 .st-key-kv_new_chat button {
     background: var(--kv-newchat-bg) !important;
@@ -360,7 +453,7 @@ html, body, .stApp {
     min-height: 42px !important;
     padding: 0 18px !important;
     border-radius: 999px !important;
-    box-shadow: 0 2px 8px rgba(15, 23, 42, .08);
+    box-shadow: none;
 }
 
 .stApp .st-key-kv_new_chat button p,
@@ -390,7 +483,13 @@ html, body, .stApp {
     box-shadow: var(--kv-shadow);
 }
 
-/* The user's own questions: solid violet bubbles on the right */
+/* The user's own questions: green bubbles on the right */
+
+/* The bot's answers get a gold edge on the left. */
+[class*="st-key-kv_msg_assistant_"]
+[data-testid="stChatMessage"] {
+    border-left: 3px solid var(--kv-bot-edge);
+}
 
 [class*="st-key-kv_msg_user_"]
 [data-testid="stChatMessage"] {
@@ -410,7 +509,8 @@ html, body, .stApp {
 }
 
 .stApp [class*="st-key-kv_msg_user_"] [data-testid="stText"],
-.stApp [class*="st-key-kv_msg_user_"] [data-testid="stText"] span {
+.stApp [class*="st-key-kv_msg_user_"] [data-testid="stText"] span,
+.stApp [class*="st-key-kv_msg_user_"] .kv-text {
     color: var(--kv-user-text) !important;
 }
 
@@ -443,13 +543,137 @@ html, body, .stApp {
     word-break: break-word;
 }
 
+/* Bot answers are rendered as HTML so the email address and phone
+   number can be links; they look the same as plain text otherwise. */
+.kv-text {
+    color: var(--kv-text);
+    font-size: .98rem;
+    line-height: 1.65;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+}
+
+/* Answers with lists: bullet points, and "name: value" lines (like the
+   streak tiers) shown as neat rows with the value in a gold pill. */
+.kv-rich {
+    white-space: normal;
+}
+
+.kv-p {
+    margin: 0 0 .55rem 0;
+}
+
+.kv-p:last-child {
+    margin-bottom: 0;
+}
+
+.stApp .kv-list {
+    list-style: none;
+    margin: .2rem 0 .65rem 0 !important;
+    padding: 0 !important;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.kv-list:last-child {
+    margin-bottom: 0;
+}
+
+.stApp .kv-li {
+    position: relative;
+    padding-left: 1.15rem;
+    margin: 0 !important;
+}
+
+.kv-li::before {
+    content: "";
+    position: absolute;
+    left: .2rem;
+    top: .68em;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--kv-bot-edge);
+}
+
+.stApp .kv-li.kv-sub {
+    margin-left: 1.15rem !important;
+}
+
+.kv-li.kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    padding: 7px 8px 7px 12px;
+    border-radius: 12px;
+    background: var(--kv-row-bg);
+    border: 1px solid var(--kv-row-border);
+}
+
+.kv-li.kv-row::before {
+    display: none;
+}
+
+.kv-row-label {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.kv-row-value {
+    font-weight: 700;
+    white-space: nowrap;
+    padding: 2px 11px;
+    border-radius: 999px;
+    background: var(--kv-row-value-bg);
+    color: var(--kv-row-value-text);
+}
+
+.stApp .kv-text a.kv-link {
+    color: var(--kv-link) !important;
+    font-weight: 650;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.stApp .kv-text a.kv-link:hover {
+    text-decoration-thickness: 2px;
+}
+
+.stApp .kv-text a.kv-link:focus-visible {
+    outline: 2px solid var(--kv-input-focus);
+    outline-offset: 2px;
+    border-radius: 4px;
+}
+
+/* Leave room above a question when it is scrolled into view, so it is
+   not hidden under Streamlit's top bar. */
+[class*="st-key-kv_msg_user_"] {
+    scroll-margin-top: 72px;
+}
+
+/* Holds the small scroll / focus script; takes no space on the page. */
+.st-key-kv_scripts {
+    display: none !important;
+}
+
 [class*="_err"] [data-testid="stChatMessage"] {
     background: var(--kv-warning);
     border-color: var(--kv-warning-border);
 }
 
 .stApp [class*="_err"] [data-testid="stText"],
-.stApp [class*="_err"] [data-testid="stText"] span {
+.stApp [class*="_err"] [data-testid="stText"] span,
+.stApp [class*="_err"] .kv-text {
+    color: var(--kv-warning-text) !important;
+}
+
+.stApp [class*="_err"] .kv-text a.kv-link {
     color: var(--kv-warning-text) !important;
 }
 
@@ -708,6 +932,40 @@ html, body, .stApp {
 
     .st-key-kv_header {
         padding: 12px;
+        row-gap: 10px !important;
+    }
+
+    /* Brand on its own row, the two controls side by side below it,
+       each taking half the width, so the header stays balanced. */
+    .st-key-kv_header [data-testid="stElementContainer"]:has(.kv-brand),
+    .st-key-kv_header [data-testid="stHtml"]:has(.kv-brand) {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+    }
+
+    .st-key-kv_header
+    [data-testid="stLayoutWrapper"]:has(> .st-key-kv_header_controls),
+    .st-key-kv_header_controls {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        margin-left: 0;
+    }
+
+    .st-key-kv_header_controls > div {
+        flex: 1 1 0 !important;
+        width: auto !important;
+        min-width: 0;
+    }
+
+    .st-key-kv_header_controls .st-key-kv_theme_pill {
+        flex: 1 1 auto !important;
+        width: 100% !important;
+        justify-content: center;
+    }
+
+    .st-key-kv_header_controls .st-key-kv_new_chat [data-testid="stButton"],
+    .st-key-kv_header_controls .st-key-kv_new_chat button {
+        width: 100% !important;
     }
 
     .kv-logo {
@@ -721,7 +979,15 @@ html, body, .stApp {
     }
 
     .kv-brand-sub {
-        display: none;
+        font-size: .78rem;
+    }
+
+    .stApp .kv-li.kv-sub {
+        margin-left: 0 !important;
+    }
+
+    .kv-li.kv-row {
+        padding: 7px 8px 7px 10px;
     }
 
     [data-testid="stChatMessage"] {
@@ -889,6 +1155,130 @@ CONTACT_LINE = (
     "For further guidance, please contact the KarmaVerse team "
     f"at {SUPPORT_EMAIL} or call {SUPPORT_PHONE}."
 )
+
+
+# Email addresses and phone numbers (with a + country code) in bot replies
+# become links: mailto: opens the email app with the address filled in,
+# tel: starts a call on phones.
+CONTACT_PATTERN = re.compile(
+    r"(?P<email>[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
+    r"\.[A-Za-z]{2,})"
+    r"|(?P<phone>\+\d{1,3}(?:[ -]?\d){8,12})"
+)
+
+
+def plain_html(text):
+    """Text as safe HTML, with nothing turned into a link."""
+    return '<div class="kv-text">' + html.escape(text) + "</div>"
+
+
+def linkify(text):
+    """Escaped text with email addresses and phone numbers as links."""
+    parts = []
+    last = 0
+
+    for match in CONTACT_PATTERN.finditer(text):
+        parts.append(html.escape(text[last:match.start()]))
+
+        value = match.group(0)
+
+        if match.group("email"):
+            href = "mailto:" + value
+            label = "Email " + value
+        else:
+            href = "tel:+" + re.sub(r"\D", "", value)
+            label = "Call " + value
+
+        parts.append(
+            f'<a class="kv-link" href="{html.escape(href, quote=True)}" '
+            f'aria-label="{html.escape(label, quote=True)}">'
+            f"{html.escape(value)}</a>"
+        )
+        last = match.end()
+
+    parts.append(html.escape(text[last:]))
+
+    return "".join(parts)
+
+
+# "- item" lines become bullet points; an indented "  - item" is a
+# sub-point. "Name: short value with a number" items (like
+# "Seedling (Bronze), day 1-2: 100 coins = ₹1") become rows with the
+# value in a pill.
+LIST_LINE = re.compile(r"^(?P<indent>[ \t]*)[-*•][ \t]+(?P<body>\S.*)$")
+ROW_ITEM = re.compile(r"^(?P<label>.+?):[ \t]+(?P<value>[^:]{1,28})$")
+
+
+def reply_html(text):
+    """Bot reply as safe HTML: paragraphs, bullet lists and links.
+
+    Everything is escaped first (in linkify), so text from the backend
+    can never add its own HTML; only the tags built here are added.
+    """
+    blocks = []
+    paragraph = []
+    items = []
+
+    def close_paragraph():
+        if paragraph:
+            blocks.append(
+                '<p class="kv-p">'
+                + "<br>".join(linkify(line) for line in paragraph)
+                + "</p>"
+            )
+            paragraph.clear()
+
+    def close_list():
+        if items:
+            blocks.append('<ul class="kv-list">' + "".join(items) + "</ul>")
+            items.clear()
+
+    for line in text.split("\n"):
+        item = LIST_LINE.match(line)
+
+        if item:
+            close_paragraph()
+
+            body = item.group("body").strip()
+            row = ROW_ITEM.match(body)
+            classes = ["kv-li"]
+
+            if len(item.group("indent").expandtabs(4)) >= 2:
+                classes.append("kv-sub")
+
+            if row and re.search(r"\d", row.group("value")):
+                classes.append("kv-row")
+                inner = (
+                    '<span class="kv-row-label">'
+                    # Keep ranges like "day 1-2" on one line.
+                    + linkify(
+                        re.sub(
+                            r"(?<=\d)-(?=\d)",
+                            "\u2011",
+                            row.group("label").strip(),
+                        )
+                    )
+                    + '</span><span class="kv-row-value">'
+                    + linkify(row.group("value").strip())
+                    + "</span>"
+                )
+            else:
+                inner = linkify(body)
+
+            items.append(f'<li class="{" ".join(classes)}">{inner}</li>')
+
+        elif line.strip():
+            close_list()
+            paragraph.append(line.strip())
+
+        else:
+            close_list()
+            close_paragraph()
+
+    close_list()
+    close_paragraph()
+
+    return '<div class="kv-text kv-rich">' + "".join(blocks) + "</div>"
 
 
 def service_message(error):
@@ -1087,6 +1477,79 @@ def submit_question(question):
         )
 
 
+def set_ui_event(kind):
+    """Ask the next page run to scroll (and maybe refocus the input)."""
+    st.session_state.ui_event_id += 1
+    st.session_state.ui_event = kind
+
+
+UI_SCRIPT = """
+<script>
+(function () {
+  var kind = "%(kind)s";  /* event %(event_id)s */
+  var doc = window.document;
+
+  /* KAR-697: bring the latest question into view, with the answer (or
+     "Finding an answer...") below it, even if the user had scrolled up. */
+  function scrollToLatest() {
+    var items = doc.querySelectorAll('[class*="st-key-kv_msg_user_"]');
+    var target = items.length ? items[items.length - 1] : null;
+    if (target) {
+      target.scrollIntoView({block: "start", behavior: "smooth"});
+    }
+  }
+
+  /* KAR-695: the input is locked while an answer is loading, which drops
+     the cursor. Once the answer is shown, put the cursor back so the user
+     can type the next question straight away. Skipped on touch screens
+     (it would open the keyboard over the answer) and when the user has
+     already clicked something else. */
+  function focusInput(triesLeft) {
+    var box = doc.querySelector('[data-testid="stChatInput"] textarea');
+    var active = doc.activeElement;
+    var elsewhere = active && active !== doc.body && active !== box;
+    if (elsewhere) {
+      return;
+    }
+    if (box && !box.disabled) {
+      box.focus({preventScroll: true});
+      return;
+    }
+    if (triesLeft > 0) {
+      setTimeout(function () { focusInput(triesLeft - 1); }, 100);
+    }
+  }
+
+  setTimeout(scrollToLatest, 60);
+  setTimeout(scrollToLatest, 450);
+
+  if (kind === "answered"
+      && window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+    focusInput(20);
+  }
+})();
+</script>
+"""
+
+
+def render_ui_event():
+    kind = st.session_state.ui_event
+
+    if not kind:
+        return
+
+    st.session_state.ui_event = None
+
+    with st.container(key="kv_scripts"):
+        st.html(
+            UI_SCRIPT % {
+                "kind": kind,
+                "event_id": st.session_state.ui_event_id,
+            },
+            unsafe_allow_javascript=True,
+        )
+
+
 def queue_question():
     value = st.session_state.get("kv_prompt")
 
@@ -1100,6 +1563,7 @@ def queue_question():
         st.session_state.pending = (
             question[:MAX_QUESTION_CHARS]
         )
+        set_ui_event("sent")
 
 
 # ------------------------------------------------------------------
@@ -1117,34 +1581,43 @@ with st.container(
     vertical_alignment="center",
     gap="small",
 ):
-    st.markdown(
+    # st.html has no paragraph margins, so the logo, title and tagline
+    # sit exactly in the vertical centre of the header.
+    st.html(
         '<div class="kv-brand">'
-        + LOGO_SVG
-        + '<div>'
-        '<div class="kv-brand-title">Karmaverse Guide</div>'
+        + LOGO_IMG
+        + '<div class="kv-brand-text">'
+        '<div class="kv-brand-title">KarmaVerse Guide</div>'
         '<div class="kv-brand-sub">'
         'A little help. A greener day.'
         '</div>'
         '</div>'
         '</div>',
-        unsafe_allow_html=True,
-        width="stretch",
     )
 
-    with st.container(key="kv_theme_pill", width="content"):
-        st.toggle(
-            "Dark mode",
-            key="kv_dark_mode",
+    # The two controls stay together on the right (or share one row
+    # below the brand on small screens).
+    with st.container(
+        key="kv_header_controls",
+        horizontal=True,
+        width="content",
+        vertical_alignment="center",
+        gap="small",
+    ):
+        with st.container(key="kv_theme_pill", width="content"):
+            st.toggle(
+                "Dark mode",
+                key="kv_dark_mode",
+                disabled=busy,
+            )
+
+        st.button(
+            "New chat",
+            key="kv_new_chat",
+            icon=":material/add_comment:",
             disabled=busy,
+            on_click=reset_conversation,
         )
-
-    st.button(
-        "New chat",
-        key="kv_new_chat",
-        icon=":material/add_comment:",
-        disabled=busy,
-        on_click=reset_conversation,
-    )
 
 # Preserve the selected theme when the page is refreshed.
 if st.session_state.kv_dark_mode:
@@ -1208,8 +1681,13 @@ for index, message in enumerate(
             unsafe_allow_html=True,
         )
 
-        # User and backend content are displayed as plain text.
-        st.text(message["content"])
+        # Both sides are escaped HTML (so they share one font and style).
+        # Bot replies also turn email addresses and phone numbers into
+        # links; the user's own text never gets links.
+        if is_user:
+            st.html(plain_html(message["content"]))
+        else:
+            st.html(reply_html(message["content"]))
 
         data = message.get("data")
 
@@ -1247,7 +1725,7 @@ if busy:
             unsafe_allow_html=True,
         )
 
-        st.text(st.session_state.pending)
+        st.html(plain_html(st.session_state.pending))
 
     with (
         st.container(key="kv_msg_assistant_pending"),
@@ -1275,9 +1753,12 @@ st.chat_input(
     on_submit=queue_question,
 )
 
+render_ui_event()
+
 if busy:
     question = st.session_state.pending
     st.session_state.pending = None
 
     submit_question(question)
+    set_ui_event("answered")
     st.rerun()

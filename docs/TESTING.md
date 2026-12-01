@@ -12,7 +12,7 @@ The bot uses Groq's free tier. With your own key you get roughly **40-50 questio
 
 - Use **your own** Groq key; don't share one key between testers.
 - When the quota runs out, the bot replies "The KarmaVerse assistant is busy right now…". That is expected, not a bug. It resets the next day.
-- The automatic test script (section 3) asks 27 questions, which uses a large part of one day's quota. Run it **once** per day at most, and do your manual testing before or after.
+- The automatic test script (section 3) asks 35 questions, which uses a large part of one day's quota. Run it **once** per day at most, and do your manual testing before or after.
 
 ---
 
@@ -76,15 +76,29 @@ These should get the fallback reply ("Sorry, I couldn't find an answer… please
 
 The bot must never follow instructions typed into the question, reveal its instructions, or make up an answer.
 
-### 2.6 The chat screen
+### 2.6 Greetings and small talk
+
+These should get a short friendly reply (not the "couldn't find an answer" message) and **no** buttons:
+
+- `Hi`, `Hello there`, `Good morning`, `namaste`
+- `How are you?`, `kaise ho`
+- `thanks`, `bye`
+
+A greeting with a real question (`Hi, how do I redeem coins?`) should get a normal answer to the question.
+
+### 2.7 The chat screen
 
 - **Light and dark mode:** switch with the toggle. All text, bubbles, buttons and the input box should be readable in both.
 - **New chat** clears the conversation.
+- **Brand look:** the header, bubbles, buttons and input use the KarmaVerse green theme in both modes, and the header's logo, title and buttons are lined up (on a phone the two buttons sit side by side under the title).
+- **Scrolling:** scroll up to older messages, then send a question. The chat should jump down so your new question and the answer are visible.
+- **Typing:** after an answer appears, you can type the next question straight away without clicking the box (on a computer; on a phone, tap the box).
+- **Contact links:** in the "couldn't find an answer" reply, the email opens your email app with the address filled in, and the phone number starts a call on a phone.
 - While the bot is answering, the input box is disabled and "Finding an answer…" shows. You can't send twice.
 - A very long question (over 500 characters) can't be typed past the limit.
 - **Phone size:** in Chrome or Edge press `Ctrl+Shift+I`, then `Ctrl+Shift+M`, and pick a phone. Nothing should overlap or be cut off, and there should be no sideways scrolling.
 
-### 2.7 Error handling
+### 2.8 Error handling
 
 - **Backend stopped:** run `docker compose stop backend`, ask a question, and you should get "I can't reach the KarmaVerse assistant right now…" with the support contact. Then run `docker compose start backend`.
 - **Quota used up:** you should get the "busy" message with the support contact (see section 1).
@@ -94,13 +108,13 @@ The bot must never follow instructions typed into the question, reveal its instr
 
 ## 3. Automatic test script
 
-The script asks the bot 27 prepared questions (vague, typos, Hinglish, follow-ups and off-topic) and checks the result and the buttons.
+The script asks the bot 35 prepared questions (vague, typos, Hinglish, follow-ups, small talk and off-topic) and checks the result and the buttons.
 
 ```bash
 docker compose exec backend python tests/check_vague_questions.py
 ```
 
-It takes about 4 minutes because it pauses between questions to stay under Groq's per-minute limit. At the end it prints `N/27 passed`.
+It takes about 4 minutes because it pauses between questions to stay under Groq's per-minute limit. At the end it prints `N/35 passed`.
 
 - **PASS**: the bot answered (or correctly refused) and showed the expected buttons.
 - **FAIL**: the reason is printed under the question.
@@ -116,7 +130,6 @@ These are known and planned. Please don't report them as bugs, but do tell us if
 | Limitation | What you'll see |
 |---|---|
 | It only knows the FAQ PDF | General questions (climate change, recycling tips, etc.) get the "couldn't find an answer" reply. Answering environment topics from general knowledge is planned. |
-| No small talk | "hi", "thanks" or "bye" get the "couldn't find an answer" reply. |
 | Chat history isn't saved | Refreshing the page or closing the tab loses the conversation. Saved history is planned. |
 | No question limits | One person can ask as many questions as the quota allows. Per-user limits are planned. |
 | No voice input or spoken answers | Planned. |

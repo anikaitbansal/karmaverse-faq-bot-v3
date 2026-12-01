@@ -45,13 +45,15 @@ Saved state:
 ### In the backend (`backend/rag_service.py`, `answer_from_active_pdf`)
 
 1. **Check the request:** the question length, that a PDF is active, and that the history belongs to the active PDF (otherwise the history is ignored).
+   - **Small talk first:** if the whole message is a greeting or small talk ("hi", "how are you?", "thanks", "bye"), `backend/small_talk.py` returns a fixed friendly reply straight away (status `answered`, no buttons). No PDF search and no Groq call. A greeting mixed with a real question goes through the normal steps below.
 2. **Groq call 1, rewrite:** turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). If this step fails, the bot searches with the user's own words.
 3. **Search the PDF:** both the rewritten question and the original are turned into vectors and searched in Qdrant, filtered to the active PDF only. The best 5 pieces are kept.
 4. **Match check:** pieces scoring below `RAG_MIN_SCORE` (default 0.50) are dropped. If none are left, the bot gives the fallback reply.
 5. **Groq call 2, answer:** the model gets the question, the PDF pieces, the recent conversation and the list of allowed buttons. It must return structured JSON: an answer, exact quotes from the pieces as evidence, and up to 3 button IDs, or "fallback" if the pieces don't answer the question.
 6. **Verify:** the answer is rejected (and replaced with the fallback) if it is empty or too long, contains a web link, has no evidence, or if **none** of its quotes can be found word for word in the PDF pieces. Quotes that can't be found are dropped.
 7. **Buttons:** the button IDs the model chose are turned into labels and links from `data/navigation_routes.json`. If the model chose none, buttons are added for destinations the answer itself mentions (for example "daily quiz"). Max 3.
-8. **Reply:** `{status, answer, navigation, active_document_id}`. The quotes (citations) are kept internal and not sent to the chat screen.
+8. **Finishing touch** (`backend/answer_style.py`): after every check has passed, one topic emoji is added at the start (for example 🪙 coins, 🚚 pickups, 💰 wallet, 🎯 quiz, 🎁 referrals, 📞 support) and streak tier lines get their medal (🥉 Bronze to 👑 Royal). Only objects and symbols, never faces. Small-talk replies have their own (👋, 🌱, 🌿).
+9. **Reply:** `{status, answer, navigation, active_document_id}`. The quotes (citations) are kept internal and not sent to the chat screen.
 
 ### Back in the frontend
 

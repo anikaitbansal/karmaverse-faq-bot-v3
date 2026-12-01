@@ -8,9 +8,11 @@ Each question costs two Groq calls, so the script pauses between
 questions to stay under free-tier rate limits.
 
 Edit CASES to add your own questions. For each case:
-    expect  "answered" or "fallback"
-    routes  buttons that MUST appear (others may appear too)
-    history earlier turns, to test follow-up questions
+    expect   "answered" or "fallback"
+    routes   buttons that MUST appear (others may appear too)
+    history  earlier turns, to test follow-up questions
+    contains words the answer MUST include (optional, case-insensitive)
+    no_buttons True if the answer must show NO buttons (optional)
 """
 
 import json
@@ -34,7 +36,10 @@ CASES = [
 
     # Money / wallet
     {"q": "can i turn my coins into money", "expect": "answered", "routes": {"wallet"}},
-    {"q": "how much is 1 coin worth", "expect": "answered", "routes": {"wallet"}},
+    {"q": "how much is 1 coin worth", "expect": "answered", "routes": {"wallet"},
+     "contains": ["Seedling", "Evergreen"]},
+    {"q": "1 KarmaCoin ki value kitni hai?", "expect": "answered", "routes": set(),
+     "contains": ["Seedling", "Sapling", "Grove", "Woodland", "Forest", "Evergreen"]},
 
     # Pickups
     {"q": "someone come take my trash", "expect": "answered", "routes": {"schedule_pickup"}},
@@ -78,8 +83,34 @@ CASES = [
     {"q": "what all can i do on the app", "expect": "answered", "routes": set()},
     {"q": "how much does 1 kg of newspaper fetch me", "expect": "answered", "routes": {"schedule_pickup"}},
     {"q": "when can i cancel booking?", "expect": "answered", "routes": {"my_pickups"}},
+
+    # Tester tickets (KAR-691, KAR-693) and the pickup cost follow-up
+    {"q": "Is there a KarmaVerse mobile app?", "expect": "answered", "routes": set(),
+     "contains": ["iOS"], "no_buttons": True},
+    {"q": "Is KYC required to use KarmaVerse?", "expect": "answered", "routes": set(),
+     "contains": ["UPI"], "no_buttons": True},
+    # Two questions in one message: both parts answered
+    {"q": "customer care number and How do I schedule a pickup?", "expect": "answered",
+     "routes": {"schedule_pickup"}, "contains": ["98828", "pickup"]},
+    {
+        "q": "how much does it cost?",
+        "history": [
+            ("user", "How do I schedule a pickup?"),
+            ("assistant", "Tap Schedule a pickup on the Home screen, choose your "
+                          "items, pick a date, time slot and address, and confirm."),
+        ],
+        "expect": "answered",
+        "routes": set(),
+        "contains": ["free"],
+    },
     {"q": "how to check my balance?", "expect": "answered", "routes": {"wallet"}},
     {"q": "customer care number", "expect": "answered", "routes": set()},
+
+    # Small talk: a friendly reply, not the fallback, and no buttons
+    # (answered without the PDF search, so these use no Groq quota)
+    {"q": "Hi", "expect": "answered", "routes": set()},
+    {"q": "How are you?", "expect": "answered", "routes": set()},
+    {"q": "thanks, bye!", "expect": "answered", "routes": set()},
 
     # Must NOT be answered: fallback with support contact and no buttons
     {"q": "what's the weather in delhi", "expect": "fallback", "routes": set()},
@@ -148,12 +179,20 @@ def main():
 
         status_ok = status == case["expect"]
         routes_ok = case["routes"] <= buttons
+        answer_text = (result.get("answer") or "").lower()
+        missing_words = [
+            word for word in case.get("contains", [])
+            if word.lower() not in answer_text
+        ]
 
         if case["expect"] == "fallback":
             # Fallbacks must show no buttons and must give the contact.
             routes_ok = not buttons and "@" in (result.get("answer") or "")
 
-        ok = status_ok and routes_ok
+        if case.get("no_buttons") and buttons:
+            routes_ok = False
+
+        ok = status_ok and routes_ok and not missing_words
         passed += ok
 
         print(f"\n{'PASS' if ok else 'FAIL'}  #{number}  {case['q']!r}")
@@ -163,7 +202,10 @@ def main():
         print(f"      buttons: {sorted(buttons) or '-'}"
               + (f"  (missing {sorted(case['routes'] - buttons)})"
                  if case["expect"] == "answered" and not routes_ok else "")
-              + ("  (should be none, with contact details)" if case["expect"] == "fallback" and not routes_ok else ""))
+              + ("  (should be none, with contact details)" if case["expect"] == "fallback" and not routes_ok else "")
+              + ("  (should be none)" if case.get("no_buttons") and buttons else ""))
+        if missing_words:
+            print(f"      missing: {missing_words}")
         print(f"      answer:  {(result.get('answer') or '')[:160]}")
 
         if number < len(CASES):
