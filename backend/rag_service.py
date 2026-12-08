@@ -23,7 +23,7 @@ ROUTES_FILE = (
 )
 
 SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "info@karmaverse.earth")
-SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "+91 70931 98828")
+SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "+91 99071 91928")
 
 FALLBACK_ANSWER = (
     "Sorry, I couldn't find an answer to that in the KarmaVerse help "

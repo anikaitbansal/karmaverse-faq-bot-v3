@@ -1150,7 +1150,7 @@ def render_action(navigation, key, disabled=False):
 # ------------------------------------------------------------------
 
 SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "info@karmaverse.earth")
-SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "+91 70931 98828")
+SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "+91 99071 91928")
 CONTACT_LINE = (
     "For further guidance, please contact the KarmaVerse team "
     f"at {SUPPORT_EMAIL} or call {SUPPORT_PHONE}."

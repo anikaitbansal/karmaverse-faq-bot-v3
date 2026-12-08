@@ -14,6 +14,10 @@ import re
 # the answer. The first topic that matches picks the emoji.
 TOPIC_EMOJIS = [
     ("kyc", re.compile(r"\bkyc\b", re.I), "📝"),
+    ("carbon", re.compile(r"\bcarbon\b|\bco2\b|co₂|emission", re.I), "🌱"),
+    ("knowledge", re.compile(r"knowledge hub|\barticles?\b", re.I), "📚"),
+    ("events", re.compile(r"\bevents?\b|eventhub|\bchallenges?\b", re.I), "📅"),
+    ("notifications", re.compile(r"notification|\balerts?\b|bell icon", re.I), "🔔"),
     ("streak", re.compile(r"\bstreak", re.I), "🔥"),
     ("quiz", re.compile(r"\bquiz", re.I), "🎯"),
     ("referral", re.compile(r"\brefer|\breferral|\binvit", re.I), "🎁"),
