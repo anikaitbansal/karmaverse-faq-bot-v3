@@ -1,7 +1,8 @@
 fastapi
 uvicorn[standard]
 groq
-streamlit>=1.66
+openai==3.66.0
+streamlit==1.68.0
 requests
 
 qdrant-client==1.19.1
