@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 
 import av
 import numpy as np
+import webrtcvad
 
 from backend.llm_service import (
     API_ERRORS,
@@ -112,6 +113,18 @@ USER_FLAG_PER_DAY = int(env_number("VOICE_USER_FLAG_PER_DAY", 50))
 SPEECH_DBFS = env_number("VOICE_SPEECH_DBFS", -45)
 MIN_LOUD_SECONDS = env_number("VOICE_MIN_LOUD_SECONDS", 0.25)
 NO_SPEECH_PROB = env_number("VOICE_NO_SPEECH_PROB", 0.6)
+
+# Speech detector (decided 10 Dec 2026, option B): WebRTC's voice detector
+# checks for a human voice before Whisper, so noise uses no quota.
+# Level 0 (lenient) to 3 (strict). A recording needs one stretch of voice
+# at least this long; taps and clicks are shorter.
+VAD_LEVEL = int(env_number("VOICE_VAD_LEVEL", 2))
+MIN_VOICE_RUN_SECONDS = env_number("VOICE_MIN_VOICE_RUN_SECONDS", 0.3)
+
+# Whisper's average word confidence (log scale, 0 = certain). In the
+# 10 Dec tests, invented text scored -0.98 and -1.51; real questions
+# scored -0.16 to -0.28. Below this limit: "I didn't catch that".
+MIN_WORD_CONFIDENCE = env_number("VOICE_MIN_WORD_CONFIDENCE", -0.8)
 INVENTED_PHRASE_NO_SPEECH_PROB = env_number(
     "VOICE_INVENTED_PHRASE_NO_SPEECH_PROB", 0.3
 )
@@ -123,13 +136,12 @@ USER_ID = re.compile(USER_ID_PATTERN)
 # writes Hinglish in English letters, which the bot already handles.
 WHISPER_LANGUAGE = "en"
 
-# Whisper's word hint: the app's own words, plus a short Hinglish
-# example in English letters, which nudges Whisper to write mixed
-# Hindi-English speech in English letters.
+# Whisper's word hint: the app's own words only. The Hinglish example
+# sentences were removed on 10 Dec 2026: with no words to hear, Whisper
+# copied them ("Ek kg jeans."), and "always English" now does their job.
 WORD_HINT = (
     "KarmaVerse, KarmaCoins, pickup, kabadi, quiz, streak, wallet, KYC, "
-    "e-waste, kg, kilo. Ek kg jeans ke liye kitne coins milenge? "
-    "Do kilo jeans."
+    "e-waste, kg, kilo."
 )
 
 # Phrases Whisper is known to invent from silence or noise. Dropped only
@@ -357,7 +369,28 @@ def detect_format(data: bytes) -> str | None:
 class AudioInfo:
     seconds: float
     loud_seconds: float
+    voice_seconds: float
     wav_16k: bytes
+
+
+def longest_voice_run(samples: "np.ndarray", rate: int) -> float:
+    """Seconds of the longest unbroken stretch the speech detector marks
+    as a human voice (30 ms steps)."""
+    detector = webrtcvad.Vad(min(max(VAD_LEVEL, 0), 3))
+    step = int(rate * 0.03)
+    longest = 0
+    current = 0
+
+    for start in range(0, samples.size - step + 1, step):
+        frame = samples[start:start + step].tobytes()
+
+        if detector.is_speech(frame, rate):
+            current += 1
+            longest = max(longest, current)
+        else:
+            current = 0
+
+    return longest * 0.03
 
 
 def decode_audio(data: bytes, audio_format: str) -> AudioInfo:
@@ -437,6 +470,7 @@ def decode_audio(data: bytes, audio_format: str) -> AudioInfo:
     return AudioInfo(
         seconds=seconds,
         loud_seconds=loud_seconds,
+        voice_seconds=longest_voice_run(samples, rate),
         wav_16k=buffer.getvalue(),
     )
 
@@ -530,6 +564,10 @@ def heard_words(result: dict) -> str:
     ):
         raise VoiceError("no_speech", "Whisper reported no speech")
 
+    # Whisper unsure of its own words: mumbling, noise or invented text.
+    if logprob and sum(logprob) / len(logprob) < MIN_WORD_CONFIDENCE:
+        raise VoiceError("no_speech", "low word confidence")
+
     words = comparable(text)
 
     if (
@@ -544,11 +582,58 @@ def heard_words(result: dict) -> str:
     if "kabadi quiz streak" in words:
         raise VoiceError("no_speech", "word hint repeated")
 
+    # The same one or two sounds over and over ("Wow wow wow wow...").
+    word_list = words.split()
+
+    if len(word_list) >= 4 and len(set(word_list)) <= 2:
+        raise VoiceError("no_speech", "repeated sounds")
+
     if len(text) > MAX_TRANSCRIPT_CHARS:
         cut = text[:MAX_TRANSCRIPT_CHARS]
         text = cut.rsplit(" ", 1)[0] if " " in cut else cut
 
     return text
+
+
+def whisper_numbers(
+    result: dict | None,
+    loud_seconds: float | None,
+    voice_seconds: float | None = None,
+) -> str:
+    """The noise checks' and Whisper's numbers for the log, used to tune
+    the limits (no audio and no heard words are logged)."""
+    parts = []
+
+    if loud_seconds is not None:
+        parts.append(f"loud={loud_seconds:.1f}s")
+
+    if voice_seconds is not None:
+        parts.append(f"voice={voice_seconds:.2f}s")
+
+    segments = (result or {}).get("segments") or []
+
+    def values(key):
+        return [
+            s[key] for s in segments
+            if isinstance(s, dict) and isinstance(s.get(key), (int, float))
+        ]
+
+    no_speech = values("no_speech_prob")
+    logprob = values("avg_logprob")
+    compression = values("compression_ratio")
+
+    if no_speech:
+        parts.append(f"no_speech={max(no_speech):.2f}")
+    if logprob:
+        parts.append(f"logprob={min(logprob):.2f}")
+    if compression:
+        parts.append(f"compression={max(compression):.2f}")
+    if result is not None:
+        parts.append(f"segments={len(segments)}")
+        words = len(str(result.get("text") or "").split())
+        parts.append(f"words={words}")
+
+    return " ".join(parts)
 
 
 def transcribe_question(data: bytes, user_id: str | None) -> dict:
@@ -559,6 +644,9 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
     """
     audio_format = None
     seconds = None
+    loud_seconds = None
+    voice_seconds = None
+    result = None
 
     if not user_id or not USER_ID.match(user_id):
         log_voice(user_id, "missing_user_id", len(data))
@@ -589,6 +677,7 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
 
         info = decode_audio(data, audio_format)
         seconds = info.seconds
+        loud_seconds = info.loud_seconds
 
         if info.seconds < MIN_SECONDS:
             raise VoiceError("too_short")
@@ -596,6 +685,13 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
         if info.loud_seconds < MIN_LOUD_SECONDS:
             raise VoiceError(
                 "no_speech", f"silent, loud for {info.loud_seconds:.2f} s"
+            )
+
+        voice_seconds = info.voice_seconds
+
+        if info.voice_seconds < MIN_VOICE_RUN_SECONDS:
+            raise VoiceError(
+                "no_speech", f"no voice, longest {info.voice_seconds:.2f} s"
             )
 
         daily_use.reserve(info.seconds)
@@ -610,7 +706,12 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
             len(data),
             audio_format,
             seconds,
-            error.log_detail,
+            " ".join(
+                part for part in (
+                    error.log_detail,
+                    whisper_numbers(result, loud_seconds, voice_seconds),
+                ) if part
+            ),
         )
         raise
 
@@ -626,7 +727,8 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
         len(data),
         audio_format,
         seconds,
-        f"language={result.get('language') or '-'}",
+        f"language={result.get('language') or '-'} "
+        + whisper_numbers(result, loud_seconds, voice_seconds),
     )
 
     return {
@@ -673,6 +775,13 @@ def say_kilograms(match: re.Match) -> str:
     return f"{amount} {unit}"
 
 
+def say_phone(match: re.Match) -> str:
+    # Digit by digit in groups ("plus 9 1, 9 9 0 7 1, 9 1 9 2 8"), or the
+    # voice reads "99071" as "ninety-nine thousand and seventy-one".
+    groups = ["91", match.group(1), match.group(2)]
+    return "plus " + ", ".join(" ".join(group) for group in groups)
+
+
 def say_web_address(match: re.Match) -> str:
     return f"{match.group(1)} dot {match.group(2).lower()}"
 
@@ -692,7 +801,7 @@ def speech_text(answer: str) -> str:
         text,
     )
     text = WEB_ADDRESS.sub(say_web_address, text)
-    text = PHONE_IN.sub(r"plus 91, \1, \2", text)
+    text = PHONE_IN.sub(say_phone, text)
     text = RUPEES.sub(say_rupees, text)
     text = KG_AMOUNT.sub(say_kilograms, text)
     text = re.sub(r"\bkgs?\b", "kilogram", text, flags=re.I)

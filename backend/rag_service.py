@@ -267,6 +267,12 @@ Your factual knowledge is restricted to source_passages from the active PDF.
 Answer rules:
 - Answer only when source_passages directly support the answer.
 - Do not use general knowledge or fill missing information.
+- The passages must be about the user's actual topic. A general passage
+  (for example "contact support" or "Need help") does not answer a
+  question about something the passages never mention, such as a stolen
+  purse, a crime, news, a TV show, health or another company. Return
+  "fallback" for those. Never invent a KarmaVerse process for a situation
+  the passages do not describe.
 - Understand obvious typing errors using resolved_question, but preserve
   the meaning, negations, numbers and conditions of the actual question.
 - If information is missing, ambiguous or conflicting, return status
@@ -304,6 +310,11 @@ Pickup rates (M2):
   work out yourself. When the rate line in the passage shows a rupee
   value in brackets, copy it as written, for example "Jeans earn 100
   KarmaCoins (₹10) per kg."
+- Every rate must say its unit, as the passage's section states it: per kg,
+  or per piece (if working / if not working). Write it as a full sentence
+  with the item, "KarmaCoins" and the unit. Never copy a bare rate line
+  from the passages such as "- jeans 100 (₹10)": without the unit the user
+  can't tell whether it is per kg or per piece.
 - When the user asks what a number of coins is worth, give the conversion
   rates exactly as the passages state them (pickup coins, and the
   reward-coin rate of each tier). Do not work out the amount for the
@@ -505,6 +516,17 @@ Items:
 - Return one string no longer than 500 characters.
 - Return JSON matching the supplied schema.
 
+Off-topic messages (10 Dec 2026):
+- If the latest message is not something a KarmaVerse user would ask
+  the assistant, return exactly OFF_TOPIC as the question. Examples: a
+  line of film or TV dialogue, a remark about other people, a news
+  story, or a question about something unrelated to KarmaVerse, waste,
+  recycling, pickups, coins, rewards or the app (a stolen purse, the
+  weather, cricket scores, another company).
+- Short, vague or casual messages about KarmaVerse topics are NOT
+  off-topic ("coins?", "how to get coins", "pickup kab aayega"): expand
+  them as usual. When unsure, rewrite as usual.
+
 Examples:
 
 Latest message: how mnay questions does quix have?
@@ -582,6 +604,12 @@ Output: {"question": "What is my KarmaCoin wallet balance?"}
 
 Latest message: coins for my old oven
 Output: {"question": "How many KarmaCoins do I get for an old oven? (search hint: large appliances)"}
+
+Latest message: Well, they did more than that. I noticed that you've been entrusted with a lot of rather important responsibilities.
+Output: {"question": "OFF_TOPIC"}
+
+Latest message: He's taking her purse.
+Output: {"question": "OFF_TOPIC"}
 """
 
 
@@ -633,6 +661,9 @@ def normalized_text(text: str) -> str:
 def comparable_text(text: str) -> str:
     """Whitespace-, punctuation- and case-insensitive form for matching."""
     return normalized_text(text.translate(PUNCTUATION_MAP)).lower()
+
+
+OFF_TOPIC = re.compile(r"[\"']?OFF_TOPIC[\"'.]?", re.IGNORECASE)
 
 
 def fallback(
@@ -816,6 +847,40 @@ RATE_IN_ANSWER = re.compile(
     r"\bper\s+(?:kg|kilogram|piece)\b|\bnot\s+working\b",
     re.IGNORECASE,
 )
+
+# A pickup rate as the PDF writes it: coins, then rupees in brackets
+# ("100 (₹10)", "15,000 KarmaCoins (₹1,500)").
+RATE_WITH_RUPEES = re.compile(
+    r"\d[\d,]*\s*(?:karma\s*coins?|coins?)?\s*\(\s*₹",
+    re.IGNORECASE,
+)
+RATE_UNIT = re.compile(
+    r"\bper\s+(?:kg|kilo|kilogram|piece|item)s?\b|\bworking\b",
+    re.IGNORECASE,
+)
+
+
+# Amounts in brackets that are not item rates (minimum pickup, balances,
+# cash-outs) need no "per kg".
+NOT_A_RATE = re.compile(
+    r"\b(?:minimum|at\s+least|balance|withdraw\w*|cash\s*out|redeem\w*|"
+    r"bonus|reward)\b",
+    re.IGNORECASE,
+)
+
+
+def rate_without_unit(answer: str) -> bool:
+    """True when the answer gives an item's pickup rate but never says
+    whether it is per kg or per piece (10 Dec 2026: "- jeans 100 (₹10)"
+    read like a per-piece price)."""
+    if RATE_UNIT.search(answer):
+        return False
+
+    for piece in re.split(r"(?<=[.!?])\s+|\n", answer):
+        if RATE_WITH_RUPEES.search(piece) and not NOT_A_RATE.search(piece):
+            return True
+
+    return False
 
 
 def add_pickup_button_for_rates(
@@ -1143,6 +1208,11 @@ def answer_from_active_pdf(
         logger.warning("Rewrite skipped: %s", error)
         standalone_question = question
 
+    # Not a KarmaVerse question (for example TV dialogue picked up by the
+    # mic): the fallback reply, with no search and no answer call.
+    if OFF_TOPIC.fullmatch(standalone_question.strip()):
+        return fallback("off_topic", current_document_id)
+
     sub_questions = split_questions(standalone_question)
 
     retrieval = retrieve_for_questions(
@@ -1252,28 +1322,50 @@ def answer_from_active_pdf(
             "grounded_pdf_answer",
         )
 
+        answered = generated.status == "answered"
+
         calculated = (
             numbers_in(generated.answer) - allowed_numbers
-            if generated.status == "answered"
+            if answered
             else set()
         )
+        no_unit = answered and rate_without_unit(generated.answer)
 
-        # The model sometimes multiplies anyway (for example 5.2 kg x 100).
-        # Ask once more with a correction; this costs one extra call only
-        # when it happens.
+        # The model sometimes multiplies anyway (for example 5.2 kg x 100),
+        # or copies a bare rate line without "per kg". Ask once more with a
+        # correction; this costs one extra call only when it happens.
+        corrections = []
+
         if calculated:
             logger.warning(
                 "Answer calculated %s; asking the model once more "
                 "without calculations",
                 sorted(calculated),
             )
-            answer_payload["correction"] = (
+            corrections.append(
                 "Your previous answer contained numbers that are not in "
                 f"source_passages or the question ({', '.join(sorted(calculated))}). "
                 "That means you calculated. Do not multiply, divide or "
                 "add numbers. Give the rates exactly as the passages state "
                 "them, including any rupee value in brackets."
             )
+
+        if no_unit:
+            logger.warning(
+                "Answer gave a rate without its unit; asking the model "
+                "once more: %r",
+                generated.answer[:200],
+            )
+            corrections.append(
+                "Your previous answer gave a rate without saying whether "
+                "it is per kg or per piece. Write each rate as a full "
+                "sentence with the item, KarmaCoins and the unit from the "
+                "passage, for example \"Jeans earn 100 KarmaCoins (₹10) "
+                "per kg.\""
+            )
+
+        if corrections:
+            answer_payload["correction"] = " ".join(corrections)
             generated = call_structured(
                 SYSTEM_PROMPT,
                 answer_payload,
@@ -1346,6 +1438,14 @@ def answer_from_active_pdf(
         routes_mentioned_in(answer),
         [item["route_id"] for item in navigation],
     )
+
+    if rate_without_unit(answer):
+        logger.warning(
+            "Answer still gives a rate without its unit: %r; "
+            "resolved_question=%r",
+            answer[:200],
+            standalone_question,
+        )
 
     unexplained_numbers = numbers_in(answer) - allowed_numbers
 

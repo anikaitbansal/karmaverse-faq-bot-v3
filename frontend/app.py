@@ -2,8 +2,12 @@
 
 import base64
 import html
+import io
+import json
 import os
 import re
+import uuid
+import wave
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -23,6 +27,12 @@ WEB_URL = os.getenv(
 HISTORY_MESSAGES = 20
 HISTORY_CHARS = 12000
 MAX_QUESTION_CHARS = 500
+
+# Voice questions (M2): recordings of 1 to 30 seconds. The backend allows
+# a small margin to 31 seconds, and so does this screen.
+MIN_VOICE_SECONDS = 1.0
+MAX_VOICE_SECONDS = 31.0
+VOICE_LABEL = "🎤 Voice question"
 
 ROUTES = {
     "wallet": (
@@ -140,7 +150,14 @@ def reset_conversation():
     st.session_state.selected_route = None
     st.session_state.document_changed = False
     st.session_state.pending = None
+    st.session_state.pending_audio = None
     st.session_state.toast = None
+
+
+def start_new_chat():
+    reset_conversation()
+    # Stop any reply that is being read aloud.
+    set_ui_event("reset")
 
 
 if "messages" not in st.session_state:
@@ -151,12 +168,27 @@ for name, default in (
     ("selected_route", None),
     ("document_changed", False),
     ("pending", None),
+    ("pending_audio", None),
     ("toast", None),
     ("ui_event", None),
     ("ui_event_id", 0),
+    ("ui_speak", None),
 ):
     if name not in st.session_state:
         st.session_state[name] = default
+
+# The anonymous ID the backend uses for its per-user voice safeguards.
+# Kept in a cookie (set by the read-aloud script), so it survives a page
+# refresh; a new browser gets a new random ID. It identifies nobody.
+USER_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+if "kv_uid" not in st.session_state:
+    cookie_id = st.context.cookies.get("kv_uid", "")
+    st.session_state.kv_uid = (
+        cookie_id
+        if USER_ID.match(cookie_id or "")
+        else "web-" + uuid.uuid4().hex
+    )
 
 if "kv_dark_mode" not in st.session_state:
     st.session_state.kv_dark_mode = (
@@ -908,6 +940,104 @@ html, body {
     color: var(--kv-muted) !important;
 }
 
+/* Voice (M2): the mic in the chat box, and the Listen/Stop button under
+   each bot reply (shown only when the browser has a built-in voice). */
+
+[data-testid="stChatInputMicButton"],
+[data-testid="stChatInputCancelButton"],
+[data-testid="stChatInputApproveButton"] {
+    border-radius: 50% !important;
+    width: 42px !important;
+    height: 42px !important;
+    min-width: 42px !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    align-self: center !important;
+    flex-shrink: 0;
+    color: var(--kv-link) !important;
+}
+
+[data-testid="stChatInputMicButton"]:hover {
+    background: var(--kv-accent-ring) !important;
+}
+
+[data-testid="stChatInputApproveButton"] {
+    background: var(--kv-send-bg) !important;
+    color: var(--kv-send-text) !important;
+}
+
+[data-testid="stChatInputMicButton"]:disabled {
+    color: var(--kv-muted) !important;
+}
+
+.kv-listen-row {
+    padding-top: 6px;
+}
+
+.kv-listen {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--kv-panel-border);
+    background: transparent;
+    color: var(--kv-link);
+    font: inherit;
+    font-size: .85rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+html.kv-tts .kv-listen {
+    display: inline-flex;
+}
+
+.kv-listen:hover {
+    border-color: var(--kv-accent);
+}
+
+.kv-listen:focus-visible {
+    outline: 3px solid var(--kv-input-focus);
+    outline-offset: 2px;
+}
+
+.kv-listen.kv-speaking {
+    background: var(--kv-accent-ring);
+    border-color: var(--kv-accent);
+}
+
+.kv-listen-icon {
+    font-size: .7rem;
+}
+
+.kv-mic-notice {
+    position: fixed;
+    left: 50%;
+    bottom: 96px;
+    transform: translateX(-50%);
+    max-width: min(92vw, 560px);
+    z-index: 1000;
+    background: var(--kv-warning);
+    border: 1px solid var(--kv-warning-border);
+    color: var(--kv-warning-text);
+    border-radius: 14px;
+    padding: 10px 14px;
+    box-shadow: var(--kv-shadow);
+    display: none;
+}
+
+.kv-mic-notice.kv-show {
+    display: block;
+}
+
+/* Holds the read-aloud script; takes no space on the page. */
+.st-key-kv_speech {
+    display: none !important;
+}
+
 /* Toast notifications */
 
 [data-testid="stToast"] {
@@ -1156,6 +1286,45 @@ CONTACT_LINE = (
     f"at {SUPPORT_EMAIL} or call {SUPPORT_PHONE}."
 )
 
+# Voice messages shown (and read aloud) by this screen itself. All other
+# voice messages come from the backend with their own read-aloud text.
+MSG_DIDNT_CATCH = "I didn't catch that. Please tap the mic and try again."
+MSG_TOO_LONG = (
+    "That was longer than 30 seconds. Please ask your question again "
+    "in a shorter way."
+)
+MSG_MIC_BLOCKED = (
+    "Please allow the microphone for this site to ask by voice, or type "
+    "your question."
+)
+MSG_VOICE_BUSY = (
+    "Voice questions are busy right now. Please try again in a minute, "
+    "or type your question. " + CONTACT_LINE
+)
+
+EMOJI = re.compile(
+    "[\U0001F000-\U0001FBFF\u2300-\u23FF\u2600-\u27BF\u2B00-\u2BFF"
+    "\uFE0E\uFE0F\u200D\u20E3]+"
+)
+
+
+def spoken_contact(text):
+    """This screen's own fixed messages, as they should be read aloud.
+    Bot replies come with their read-aloud text from the backend."""
+    local, _, domain = SUPPORT_EMAIL.partition("@")
+    email = f"{local} at {domain.replace('.', ' dot ')}"
+    # Digit by digit in groups, or the voice reads "99071" as
+    # "ninety-nine thousand and seventy-one".
+    groups = re.findall(r"\d+", SUPPORT_PHONE)
+    phone = ("plus " if SUPPORT_PHONE.strip().startswith("+") else "") + (
+        ", ".join(" ".join(group) for group in groups)
+    )
+
+    text = text.replace(SUPPORT_EMAIL, email)
+    text = text.replace(SUPPORT_PHONE, phone)
+    text = EMOJI.sub(" ", text)
+    return " ".join(text.split())
+
 
 # Email addresses and phone numbers (with a + country code) in bot replies
 # become links: mailto: opens the email app with the address filled in,
@@ -1332,6 +1501,8 @@ def add_message(
     data=None,
     context=False,
     error=False,
+    speech=None,
+    voice=False,
 ):
     st.session_state.messages.append(
         {
@@ -1340,17 +1511,26 @@ def add_message(
             "data": data,
             "context": context,
             "error": error,
+            # What the Listen button reads.
+            "speech": (
+                speech
+                if speech is not None
+                else spoken_contact(content)
+            ),
+            # The user's question was spoken (shown with a mic mark).
+            "voice": voice,
         }
     )
 
 
-def submit_question(question):
+def submit_question(question, voice=False):
     user_item = {
         "role": "user",
         "content": question,
         "data": None,
         "context": False,
         "error": False,
+        "voice": voice,
     }
 
     appended = False
@@ -1373,7 +1553,10 @@ def submit_question(question):
             st.session_state.history_document_id
         )
 
-        if previous_id != current_id:
+        # A conversation is tied to one reference PDF. previous_id is None
+        # before the first answer (or after New chat): nothing to clear
+        # then, so refused voice attempts above stay on screen.
+        if previous_id is not None and previous_id != current_id:
             had_context = any(
                 message.get("context")
                 for message in st.session_state.messages
@@ -1397,6 +1580,9 @@ def submit_question(question):
                 "message": question,
                 "history": history,
                 "history_document_id": current_id,
+                # Lets this user record the next voice question once
+                # this one is answered.
+                "user_id": st.session_state.kv_uid,
             },
             timeout=(5, 240),
         )
@@ -1419,6 +1605,12 @@ def submit_question(question):
         public_data = {
             "status": data["status"],
             "answer": data["answer"],
+            "speech": (
+                data.get("speech")
+                if isinstance(data.get("speech"), str)
+                and data["speech"].strip()
+                else spoken_contact(data["answer"])
+            ),
             "navigation": (
                 data.get("navigation")
                 if data["status"] == "answered"
@@ -1453,6 +1645,7 @@ def submit_question(question):
             public_data["answer"],
             data=public_data,
             context=True,
+            speech=public_data["speech"],
         )
 
     except requests.RequestException as error:
@@ -1477,10 +1670,100 @@ def submit_question(question):
         )
 
 
-def set_ui_event(kind):
-    """Ask the next page run to scroll (and maybe refocus the input)."""
+def wav_seconds(data):
+    """Length of the chat box's WAV recording, or None if unreadable."""
+    try:
+        with wave.open(io.BytesIO(data)) as recording:
+            rate = recording.getframerate()
+            return recording.getnframes() / rate if rate else None
+    except (wave.Error, EOFError):
+        return None
+
+
+def refuse_voice(message, speech=None):
+    """A voice question that can't be answered: show the mic mark as the
+    user's message and the reason as the bot's reply."""
+    add_message("user", VOICE_LABEL, voice=True)
+    add_message("assistant", message, error=True, speech=speech)
+
+
+def voice_refusal(response):
+    """The backend's message for a refused recording (error codes in
+    backend/voice_service.py)."""
+    try:
+        detail = response.json().get("detail")
+    except ValueError:
+        detail = None
+
+    if (
+        isinstance(detail, dict)
+        and isinstance(detail.get("message"), str)
+    ):
+        return detail["message"], detail.get("speech")
+
+    return MSG_VOICE_BUSY, None
+
+
+def submit_voice_question(audio, heard_slot, typing_slot):
+    """Step 1: send the recording, get the heard words and show them as
+    the user's message. Step 2: ask them like a typed question."""
+    try:
+        response = requests.post(
+            f"{API_URL}/voice/transcribe",
+            data=audio,
+            headers={
+                "X-User-Id": st.session_state.kv_uid,
+                "Content-Type": "audio/wav",
+            },
+            timeout=(5, 120),
+        )
+    except requests.RequestException:
+        refuse_voice(MSG_VOICE_BUSY)
+        return
+
+    if response.status_code != 200:
+        refuse_voice(*voice_refusal(response))
+        return
+
+    try:
+        question = str(response.json().get("text", "")).strip()
+    except (ValueError, AttributeError):
+        question = ""
+
+    if not question:
+        refuse_voice(MSG_DIDNT_CATCH)
+        return
+
+    question = question[:MAX_QUESTION_CHARS]
+
+    heard_slot.html(plain_html(question))
+    typing_slot.markdown(
+        '<div class="kv-name">KarmaVerse guide</div>'
+        '<div class="kv-typing" role="status" '
+        'aria-live="polite">Finding an answer…</div>',
+        unsafe_allow_html=True,
+    )
+
+    submit_question(question, voice=True)
+
+
+def set_ui_event(kind, speak_last=False):
+    """Ask the next page run to scroll (and maybe refocus the input).
+    speak_last: read the newest bot reply aloud (after a spoken question)."""
     st.session_state.ui_event_id += 1
     st.session_state.ui_event = kind
+    st.session_state.ui_speak = None
+
+    if speak_last:
+        for index in range(len(st.session_state.messages) - 1, -1, -1):
+            message = st.session_state.messages[index]
+
+            if message["role"] == "assistant":
+                st.session_state.ui_speak = (
+                    index,
+                    message.get("speech") or "",
+                )
+                break
 
 
 UI_SCRIPT = """
@@ -1488,6 +1771,27 @@ UI_SCRIPT = """
 (function () {
   var kind = "%(kind)s";  /* event %(event_id)s */
   var doc = window.document;
+  var speakText = %(speak_text)s;
+  var speakId = %(speak_id)s;
+
+  /* M2: a new question or a new chat stops any reply being read. After
+     a spoken question, the answer is read aloud (the script that does the
+     reading may still be loading, so it is retried for 2 seconds). */
+  if (kind === "sent" || kind === "reset") {
+    if (window.kvSpeech) { window.kvSpeech.stop(); }
+  }
+
+  function speakWhenReady(triesLeft) {
+    if (window.kvSpeech) {
+      window.kvSpeech.speak(speakText, speakId);
+    } else if (triesLeft > 0) {
+      setTimeout(function () { speakWhenReady(triesLeft - 1); }, 100);
+    }
+  }
+
+  if (speakText) {
+    speakWhenReady(20);
+  }
 
   /* KAR-697: bring the latest question into view, with the answer (or
      "Finding an answer...") below it, even if the user had scrolled up. */
@@ -1532,34 +1836,305 @@ UI_SCRIPT = """
 """
 
 
+def js_value(value):
+    """A Python value as a JavaScript literal, safe inside <script>."""
+    return json.dumps(value).replace("</", "<\\/")
+
+
 def render_ui_event():
     kind = st.session_state.ui_event
 
     if not kind:
         return
 
+    speak = st.session_state.ui_speak
     st.session_state.ui_event = None
+    st.session_state.ui_speak = None
 
     with st.container(key="kv_scripts"):
         st.html(
             UI_SCRIPT % {
                 "kind": kind,
                 "event_id": st.session_state.ui_event_id,
+                "speak_text": js_value(speak[1] if speak else ""),
+                "speak_id": js_value(str(speak[0]) if speak else ""),
             },
             unsafe_allow_javascript=True,
         )
 
 
+# The browser's own voice reads replies aloud (M2, subtopic 2): free, on
+# the device, nothing sent anywhere. Installed once per page; it survives
+# Streamlit's reruns. Listen/Stop buttons are plain in-page buttons, since
+# a Streamlit button reloads the page and would cut the voice off.
+SPEECH_SCRIPT = """
+<script>
+(function () {
+  var w = window;
+  var doc = w.document;
+
+  /* The anonymous user ID, kept for a year so a refresh keeps it. */
+  var uid = %(uid)s;
+  if (uid && !/(?:^|; )kv_uid=/.test(doc.cookie)) {
+    doc.cookie = "kv_uid=" + uid + "; path=/; max-age=31536000; SameSite=Lax";
+  }
+
+  if (w.kvSpeech) { return; }
+
+  var micMessage = %(mic_message)s;
+  var micSpeech = %(mic_speech)s;
+  var synth = w.speechSynthesis;
+
+  if (!synth || typeof w.SpeechSynthesisUtterance === "undefined") {
+    /* No built-in voice: the Listen buttons stay hidden. */
+    w.kvSpeech = {speak: function () {}, stop: function () {}};
+    return;
+  }
+
+  doc.documentElement.classList.add("kv-tts");
+
+  var current = null;   /* id of the reply being read, or null */
+  var token = null;     /* changes on every new reading */
+
+  /* Indian English first, then UK, then US, then any English; within a
+     language the device's default voice (decided 8 Dec 2026). */
+  function pickVoice() {
+    var voices = synth.getVoices() || [];
+    function lang(v) { return (v.lang || "").replace("_", "-").toLowerCase(); }
+    function find(test) {
+      var fallback = null;
+      for (var i = 0; i < voices.length; i++) {
+        if (test(lang(voices[i]))) {
+          if (voices[i]["default"]) { return voices[i]; }
+          if (!fallback) { fallback = voices[i]; }
+        }
+      }
+      return fallback;
+    }
+    return find(function (l) { return l === "en-in"; })
+      || find(function (l) { return l === "en-gb"; })
+      || find(function (l) { return l === "en-us"; })
+      || find(function (l) { return l.indexOf("en") === 0; });
+  }
+
+  if (synth.onvoiceschanged !== undefined) {
+    synth.onvoiceschanged = function () { synth.getVoices(); };
+  }
+  synth.getVoices();
+
+  /* Chrome stops long readings after about 15 seconds, so the text is
+     read a few sentences at a time. */
+  function pieces(text) {
+    var sentences = text.match(/[^.!?]+[.!?]*\\s*/g) || [text];
+    var out = [];
+    var part = "";
+    for (var i = 0; i < sentences.length; i++) {
+      if (part && (part + sentences[i]).length > 200) {
+        out.push(part);
+        part = "";
+      }
+      part += sentences[i];
+    }
+    if (part.trim()) { out.push(part); }
+    return out;
+  }
+
+  function showButtons() {
+    var buttons = doc.querySelectorAll(".kv-listen");
+    for (var i = 0; i < buttons.length; i++) {
+      var b = buttons[i];
+      var on = current !== null
+        && b.getAttribute("data-kv-listen") === String(current);
+      /* Only change what differs: every change is seen by the watcher
+         below, and rewriting the same text would set it off again. */
+      if (b.classList.contains("kv-speaking") === on) { continue; }
+      b.classList.toggle("kv-speaking", on);
+      b.setAttribute("aria-label", on ? "Stop reading" : "Listen to this reply");
+      var icon = b.querySelector(".kv-listen-icon");
+      var label = b.querySelector(".kv-listen-label");
+      if (icon) { icon.textContent = on ? "\u25A0" : "\u25B6"; }
+      if (label) { label.textContent = on ? "Stop" : "Listen"; }
+    }
+  }
+
+  function stop() {
+    current = null;
+    token = null;
+    synth.cancel();
+    showButtons();
+  }
+
+  function speak(text, id) {
+    stop();
+    if (!text) { return; }
+
+    var mine = {};
+    token = mine;
+    current = id;
+    showButtons();
+
+    /* A short pause after cancel(), or some browsers skip the start. */
+    setTimeout(function () {
+      if (token !== mine) { return; }
+      var voice = pickVoice();
+      var parts = pieces(text);
+      for (var i = 0; i < parts.length; i++) {
+        var u = new w.SpeechSynthesisUtterance(parts[i]);
+        u.lang = voice ? voice.lang : "en-IN";
+        try { if (voice) { u.voice = voice; } } catch (e) { /* keep lang */ }
+        u.rate = 1;
+        if (i === parts.length - 1) {
+          u.onend = u.onerror = function () {
+            if (token === mine) { current = null; token = null; showButtons(); }
+          };
+        }
+        synth.speak(u);
+      }
+      if (synth.paused) { synth.resume(); }
+    }, 60);
+  }
+
+  /* Message 4: the browser blocks the microphone. Streamlit shows its own
+     notice on the mic; ours sits above the chat box and is read aloud. */
+  function showMicBlocked() {
+    var note = doc.getElementById("kv-mic-notice");
+    if (!note) {
+      note = doc.createElement("div");
+      note.id = "kv-mic-notice";
+      note.className = "kv-mic-notice";
+      note.setAttribute("role", "alert");
+      doc.body.appendChild(note);
+    }
+    note.textContent = micMessage;
+    note.classList.add("kv-show");
+    clearTimeout(note.kvTimer);
+    note.kvTimer = setTimeout(function () { note.classList.remove("kv-show"); }, 9000);
+    speak(micSpeech, "mic");
+  }
+
+  function checkMic() {
+    var permissions = w.navigator.permissions;
+    if (!permissions || !permissions.query) { return; }
+    permissions.query({name: "microphone"}).then(function (status) {
+      if (status.state === "denied") { showMicBlocked(); return; }
+      status.onchange = function () {
+        if (status.state === "denied") { showMicBlocked(); }
+      };
+    }).catch(function () {});
+  }
+
+  doc.addEventListener("click", function (event) {
+    var target = event.target;
+    if (!target || !target.closest) { return; }
+
+    var button = target.closest(".kv-listen");
+    if (button) {
+      var id = button.getAttribute("data-kv-listen");
+      if (current !== null && String(current) === id) {
+        stop();
+      } else {
+        speak(button.getAttribute("data-kv-speech") || "", id);
+      }
+      return;
+    }
+
+    /* Reading stops on a mic tap, a new question or New chat. */
+    if (target.closest('[data-testid="stChatInputMicButton"]')) {
+      stop();
+      checkMic();
+      return;
+    }
+
+    if (target.closest('[data-testid="stChatInputSubmitButton"]')
+        || target.closest(".st-key-kv_new_chat")) {
+      stop();
+    }
+  }, true);
+
+  doc.addEventListener("keydown", function (event) {
+    var target = event.target;
+    if (event.key === "Enter" && !event.shiftKey && target && target.closest
+        && target.closest('[data-testid="stChatInput"]')) {
+      stop();
+    }
+  }, true);
+
+  /* Streamlit may redraw a reply while it is being read; keep its button
+     showing Stop. */
+  new w.MutationObserver(function () {
+    if (current !== null) { showButtons(); }
+  }).observe(doc.body, {childList: true, subtree: true});
+
+  w.kvSpeech = {speak: speak, stop: stop};
+})();
+</script>
+"""
+
+
+def render_speech_script():
+    with st.container(key="kv_speech"):
+        st.html(
+            SPEECH_SCRIPT % {
+                "uid": js_value(st.session_state.kv_uid),
+                "mic_message": js_value(MSG_MIC_BLOCKED),
+                "mic_speech": js_value(spoken_contact(MSG_MIC_BLOCKED)),
+            },
+            unsafe_allow_javascript=True,
+        )
+
+
+def listen_button(index, speech):
+    """One Listen/Stop button under a bot reply (hidden when the browser
+    has no built-in voice)."""
+    return (
+        '<div class="kv-listen-row">'
+        '<button type="button" class="kv-listen" '
+        f'data-kv-listen="{index}" '
+        f'data-kv-speech="{html.escape(speech, quote=True)}" '
+        'aria-label="Listen to this reply">'
+        '<span class="kv-listen-icon" aria-hidden="true">&#9654;</span>'
+        '<span class="kv-listen-label">Listen</span>'
+        "</button></div>"
+    )
+
+
 def queue_question():
     value = st.session_state.get("kv_prompt")
 
-    question = (
-        value.strip()
-        if isinstance(value, str)
-        else ""
-    )
+    if st.session_state.pending or st.session_state.pending_audio:
+        return
 
-    if question and not st.session_state.pending:
+    # With the mic on, the chat box returns the typed text and/or a
+    # 16 kHz WAV recording.
+    if value is None or isinstance(value, str):
+        text, audio = value or "", None
+    else:
+        text = value.get("text") or ""
+        audio = value.get("audio")
+
+    if audio is not None:
+        data = audio.getvalue()
+        seconds = wav_seconds(data)
+
+        # Checked here first, so these use no quota (the backend checks
+        # again).
+        if seconds is not None and seconds < MIN_VOICE_SECONDS:
+            refuse_voice(MSG_DIDNT_CATCH)
+            set_ui_event("answered", speak_last=True)
+            return
+
+        if seconds is not None and seconds > MAX_VOICE_SECONDS:
+            refuse_voice(MSG_TOO_LONG)
+            set_ui_event("answered", speak_last=True)
+            return
+
+        st.session_state.pending_audio = data
+        set_ui_event("sent")
+        return
+
+    question = text.strip()
+
+    if question:
         st.session_state.pending = (
             question[:MAX_QUESTION_CHARS]
         )
@@ -1571,8 +2146,12 @@ def queue_question():
 # ------------------------------------------------------------------
 
 apply_theme(st.session_state.kv_dark_mode)
+render_speech_script()
 
-busy = bool(st.session_state.pending)
+busy = bool(
+    st.session_state.pending
+    or st.session_state.pending_audio
+)
 
 with st.container(
     key="kv_header",
@@ -1616,7 +2195,7 @@ with st.container(
             key="kv_new_chat",
             icon=":material/add_comment:",
             disabled=busy,
-            on_click=reset_conversation,
+            on_click=start_new_chat,
         )
 
 # Preserve the selected theme when the page is refreshed.
@@ -1671,7 +2250,7 @@ for index, message in enumerate(
         ),
     ):
         name = (
-            "You"
+            ("You · spoken" if message.get("voice") else "You")
             if is_user
             else "KarmaVerse guide"
         )
@@ -1687,7 +2266,14 @@ for index, message in enumerate(
         if is_user:
             st.html(plain_html(message["content"]))
         else:
-            st.html(reply_html(message["content"]))
+            st.html(
+                reply_html(message["content"])
+                + listen_button(
+                    index,
+                    message.get("speech")
+                    or spoken_contact(message["content"]),
+                )
+            )
 
         data = message.get("data")
 
@@ -1712,6 +2298,8 @@ for index, message in enumerate(
                             disabled=busy,
                         )
 
+voice_busy = bool(st.session_state.pending_audio)
+
 if busy:
     with (
         st.container(key="kv_msg_user_pending"),
@@ -1721,11 +2309,22 @@ if busy:
         ),
     ):
         st.markdown(
-            '<div class="kv-name">You</div>',
+            '<div class="kv-name">'
+            + ("You · spoken" if voice_busy else "You")
+            + "</div>",
             unsafe_allow_html=True,
         )
 
-        st.html(plain_html(st.session_state.pending))
+        # For a spoken question the heard words replace this once
+        # they arrive.
+        heard_slot = st.empty()
+        heard_slot.html(
+            plain_html(
+                VOICE_LABEL + "…"
+                if voice_busy
+                else st.session_state.pending
+            )
+        )
 
     with (
         st.container(key="kv_msg_assistant_pending"),
@@ -1734,21 +2333,28 @@ if busy:
             avatar=ASSISTANT_AVATAR,
         ),
     ):
-        st.markdown(
+        typing_slot = st.empty()
+        typing_slot.markdown(
             '<div class="kv-name">KarmaVerse guide</div>'
             '<div class="kv-typing" role="status" '
-            'aria-live="polite">Finding an answer…</div>',
+            'aria-live="polite">'
+            + ("Listening…" if voice_busy else "Finding an answer…")
+            + "</div>",
             unsafe_allow_html=True,
         )
 
+# The mic sits inside the chat box (Streamlit's recorder, 16 kHz WAV).
+# The whole box, mic included, is locked until the answer is shown.
 st.chat_input(
     (
         "Finding an answer…"
         if busy
-        else "Type your question here…"
+        else "Type your question, or tap the mic…"
     ),
     key="kv_prompt",
     max_chars=MAX_QUESTION_CHARS,
+    accept_audio=True,
+    audio_sample_rate=16000,
     disabled=busy,
     on_submit=queue_question,
 )
@@ -1756,9 +2362,19 @@ st.chat_input(
 render_ui_event()
 
 if busy:
-    question = st.session_state.pending
-    st.session_state.pending = None
+    if voice_busy:
+        audio = st.session_state.pending_audio
+        st.session_state.pending_audio = None
 
-    submit_question(question)
-    set_ui_event("answered")
-    st.rerun()
+        submit_voice_question(audio, heard_slot, typing_slot)
+
+        # A spoken question gets its answer (or the reason it couldn't
+        # be answered) read aloud.
+        set_ui_event("answered", speak_last=True)
+    else:
+        question = st.session_state.pending
+        st.session_state.pending = None
+
+        submit_question(question)
+        set_ui_event("answered")
+    st.rerun()
