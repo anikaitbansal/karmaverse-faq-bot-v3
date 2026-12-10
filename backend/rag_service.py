@@ -127,12 +127,48 @@ AGENT_NOTE = "The pickup agent confirms the category at pickup."
 
 
 def item_is_listed(item: str, passages: str) -> bool:
+    """True when the item's name is in the PDF passages. A brand or
+    describing word in front doesn't count: "puma shoes" is listed when
+    "shoes" is (10 Dec 2026)."""
     words = item.strip().lower()
     words = re.sub(r"^(?:for\s+)?(?:an?|the|your|my)\s+", "", words)
     words = re.sub(r"^(?:old|used|broken)\s+", "", words)
-    return bool(words) and (
-        words in passages or words.rstrip("s") in passages
+
+    if not words:
+        return False
+
+    last_word = words.split()[-1]
+
+    return any(
+        name in passages
+        for name in (words, words.rstrip("s"), last_word, last_word.rstrip("s"))
+        if len(name) >= 3
     )
+
+
+# The item a rewritten question asks about, when the rewrite added a
+# category hint ("How many KarmaCoins do I get for an old oven? (search
+# hint: large appliances)").
+HINTED_ITEM = re.compile(
+    r"\bfor\s+(?:an?\s+|my\s+|the\s+)?(?P<item>[^?()]{2,40}?)\s*\?\s*"
+    r"\(search hint",
+    re.IGNORECASE,
+)
+
+
+def unlisted_item(standalone_question: str, passages_text: str) -> str | None:
+    """The asked-about item, if the PDF passages don't name it."""
+    match = HINTED_ITEM.search(standalone_question or "")
+
+    if not match:
+        return None
+
+    item = match.group("item").strip()
+
+    if item_is_listed(item, passages_text.lower()):
+        return None
+
+    return item
 
 
 def fix_classified_wording(answer: str, passages_text: str) -> str:
@@ -844,7 +880,7 @@ def build_navigation(
 # An answer that states an item's pickup rate always gets the Schedule
 # pickup button (M2, 9 Dec 2026), whatever words the question used.
 RATE_IN_ANSWER = re.compile(
-    r"\bper\s+(?:kg|kilogram|piece)\b|\bnot\s+working\b",
+    r"\bper\s+(?:\w+\s+)?(?:kg|kilogram|piece|pair)\b|\bnot\s+working\b",
     re.IGNORECASE,
 )
 
@@ -855,7 +891,7 @@ RATE_WITH_RUPEES = re.compile(
     re.IGNORECASE,
 )
 RATE_UNIT = re.compile(
-    r"\bper\s+(?:kg|kilo|kilogram|piece|item)s?\b|\bworking\b",
+    r"\bper\s+(?:\w+\s+)?(?:kg|kilo|kilogram|piece|item|pair)s?\b|\bworking\b",
     re.IGNORECASE,
 )
 
@@ -1330,6 +1366,13 @@ def answer_from_active_pdf(
             else set()
         )
         no_unit = answered and rate_without_unit(generated.answer)
+        passages_text = " ".join(passage["text"] for passage in source_passages)
+        missing_item = unlisted_item(standalone_question, passages_text)
+        not_told_unlisted = (
+            answered
+            and missing_item is not None
+            and "not listed by name" not in generated.answer.lower()
+        )
 
         # The model sometimes multiplies anyway (for example 5.2 kg x 100),
         # or copies a bare rate line without "per kg". Ask once more with a
@@ -1364,6 +1407,22 @@ def answer_from_active_pdf(
                 "per kg.\""
             )
 
+        # 10 Dec 2026: an oven got "Other large appliances 15,000 ..."
+        # without saying that ovens aren't listed by name.
+        if not_told_unlisted:
+            logger.warning(
+                "Answer didn't say %r is not listed by name; asking the "
+                "model once more",
+                missing_item,
+            )
+            corrections.append(
+                f'"{missing_item}" is not named in source_passages. Use the '
+                f'template: "{missing_item[:1].upper()}{missing_item[1:]} is '
+                "not listed by name in the KarmaVerse rates. The closest "
+                'category is [other ...]: [rate]. The pickup agent confirms '
+                'the category at pickup."'
+            )
+
         if corrections:
             answer_payload["correction"] = " ".join(corrections)
             generated = call_structured(
@@ -1396,6 +1455,20 @@ def answer_from_active_pdf(
         generated.answer.strip(),
         " ".join(passage["text"] for passage in source_passages),
     )
+
+    # If the retry still didn't say the item isn't listed, code says it.
+    missing_item = unlisted_item(
+        standalone_question,
+        " ".join(passage["text"] for passage in source_passages),
+    )
+
+    if missing_item and "not listed by name" not in answer.lower():
+        answer = (
+            f"{missing_item[:1].upper()}{missing_item[1:]} is not listed by "
+            f"name in the KarmaVerse rates. {answer}"
+        )
+        if "confirms the category" not in answer.lower():
+            answer = f"{answer.rstrip()} {AGENT_NOTE}"
 
     if not answer or len(answer) > 2000:
         return fallback("empty_or_oversized_answer", active_id)

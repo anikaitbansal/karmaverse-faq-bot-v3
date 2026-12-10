@@ -12,7 +12,7 @@ The bot uses Groq's free tier. With your own key and `openai/gpt-oss-120b` you g
 
 - Use **your own** Groq key; don't share one key between testers.
 - When the quota runs out, the bot replies "The KarmaVerse assistant is busy right now…". That is expected, not a bug. It resets the next day.
-- The automatic test script (section 3) asks 35 questions, which uses a large part of one day's quota. Run it **once** per day at most, and do your manual testing before or after.
+- The automatic test script (section 3) runs in groups of 7-9 questions. Run at most two groups a day, and do your manual testing before or after.
 
 ---
 
@@ -133,20 +133,30 @@ Known and accepted:
 
 ## 3. Automatic test script
 
-The script asks the bot 35 prepared questions (vague, typos, Hinglish, follow-ups, small talk and off-topic) and checks the result and the buttons.
+The script asks the bot prepared questions in **6 groups** and checks the result, the buttons, words the answer must include and words it must **not** include (for example a calculated total like "520").
+
+| Group | Questions | What it covers |
+|---|---|---|
+| `money` | 9 | Item value, coin value, cash-out, balance; no calculated totals |
+| `items` | 7 | Items not listed by name (oven, dupatta), number words ("dedh kilo"), Hindi script |
+| `offtopic` | 8 | Weather, poems, "ignore your rules", TV dialogue picked up by the mic; small talk |
+| `earning` | 8 | Ways to earn coins, typos, pickups and cancelling |
+| `quiz` | 7 | The daily quiz, referrals, "what can I do on the app" |
+| `followups` | 9 | Follow-up questions, tester tickets, the support phone |
+
+Run **one group at a time**:
 
 ```bash
-docker compose exec backend python tests/check_vague_questions.py
+docker compose exec backend python tests/check_vague_questions.py --list
+docker compose exec backend python tests/check_vague_questions.py --group money
 ```
 
-It takes about 4 minutes because it pauses between questions to stay under Groq's per-minute limit. At the end it prints `N/35 passed`.
+Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so every question at once would use more than a day's quota. A group uses at most about 63,000 tokens and takes about 10 minutes, because the script waits 60 seconds between questions (Groq's per-minute limit). **Run at most two groups a day**, and do manual testing with what's left. Small talk uses no quota and isn't waited for.
 
-- **PASS**: the bot answered (or correctly refused) and showed the expected buttons.
-- **FAIL**: the reason is printed under the question.
+- **PASS**: the bot answered (or correctly refused) with the expected buttons and wording.
+- **FAIL**: the reason is printed under the question (wrong status, missing button, missing words, or words that shouldn't be there).
 - The AI words its answers slightly differently each time. If a question fails once but passes when you run it again, report it as "flaky", not as broken.
-- If many questions fail with `HTTP 503`, your Groq quota has run out; stop and try the next day.
-
----
+- If a question shows `HTTP 503` even after the script's retries, the day's quota has run out; stop and try the next day.
 
 ## 4. Known limitations (not bugs)
 
