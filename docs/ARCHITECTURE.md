@@ -15,7 +15,7 @@ The bot runs as three Docker containers, started together by `docker-compose.yml
 | `karmaverse-qdrant` | Vector database that stores the searchable pieces of the PDF (Qdrant 1.19.2) | 6333 | (Docker image) |
 
 Outside services:
-- **Groq** (cloud) runs the AI model, `openai/gpt-oss-20b` by default. The backend calls it twice per question.
+- **Groq** (cloud) runs the AI model (`openai/gpt-oss-120b` is the tested choice, set in `.env`; `openai/gpt-oss-20b` if none is set). The backend calls it twice per question. For voice questions Groq also runs speech-to-text (`whisper-large-v3`), once per recording. All provider code is in `backend/llm_service.py`, so either can be switched to another provider in `.env` (section 6).
 - **The embedding model** `BAAI/bge-small-en-v1.5` turns text into numbers for searching. It runs **inside** the backend container (no internet call after the first download) and is cached in the `embedding_cache` Docker volume.
 
 ```
@@ -31,6 +31,8 @@ Saved state:
 - **Qdrant** (`qdrant_storage` volume): the indexed PDFs.
 - **`data/document_settings.sqlite3`**: which PDF is currently active (one row).
 - **The chat itself** lives only in the browser session; nothing is saved on the server.
+- **Voice recordings** are never saved: they are checked in memory, sent to speech-to-text, and dropped.
+- **Voice counters** (one unanswered voice question per user, the day's voice use) live in the backend's memory. They reset when the backend restarts and only work with one backend process.
 
 ---
 
@@ -38,26 +40,40 @@ Saved state:
 
 ### In the frontend (`frontend/app.py`)
 
-1. The user types a question (max 500 characters). The input box locks until the answer arrives.
-2. The frontend asks the backend which PDF is active (`GET /documents`). If it changed since the last answer, the conversation is reset so old answers don't mix with the new PDF.
-3. It sends `POST /chat` with the question, up to the last 20 successful messages (max 12,000 characters) as history, and the PDF the history belongs to.
+1. The user types a question (max 500 characters), or records one with the mic (section 3). The input box, mic included, locks until the answer arrives.
+2. The frontend asks the backend which PDF is active (`GET /documents`). If it changed since the last answer, the conversation is reset so old answers don't mix with the new PDF. (Before the first answer there is nothing to compare, so nothing is reset.)
+3. It sends `POST /chat` with the question, up to the last 20 successful messages (max 12,000 characters) as history, the PDF the history belongs to, and the browser's anonymous user ID.
 
 ### In the backend (`backend/rag_service.py`, `answer_from_active_pdf`)
 
 1. **Check the request:** the question length, that a PDF is active, and that the history belongs to the active PDF (otherwise the history is ignored).
    - **Small talk first:** if the whole message is a greeting or small talk ("hi", "how are you?", "thanks", "bye"), `backend/small_talk.py` returns a fixed friendly reply straight away (status `answered`, no buttons). No PDF search and no Groq call. A greeting mixed with a real question goes through the normal steps below.
-2. **Groq call 1, rewrite:** turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). If this step fails, the bot searches with the user's own words.
+2. **Groq call 1, rewrite:** turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). It also:
+   - sorts money questions into item value, coin value, cash-out or balance;
+   - turns number words into digits ("dedh kilo" becomes 1.5 kg);
+   - adds a category hint for items the PDF may not name ("old oven" gets "search hint: large appliances").
+
+   The user's amounts ("5.2 kg", "500 coins") are hidden from the answer step, so the AI can't multiply them. If the message is not something a KarmaVerse user would ask (TV dialogue picked up by the mic, news, unrelated topics), the rewrite returns `OFF_TOPIC` and the bot gives the fallback reply straight away, with no search. If this step fails, the bot searches with the user's own words.
 3. **Search the PDF:** both the rewritten question and the original are turned into vectors and searched in Qdrant, filtered to the active PDF only. The best 5 pieces are kept.
 4. **Match check:** pieces scoring below `RAG_MIN_SCORE` (default 0.50) are dropped. If none are left, the bot gives the fallback reply.
 5. **Groq call 2, answer:** the model gets the question, the PDF pieces, the recent conversation and the list of allowed buttons. It must return structured JSON: an answer, exact quotes from the pieces as evidence, and up to 3 button IDs, or "fallback" if the pieces don't answer the question.
 6. **Verify:** the answer is rejected (and replaced with the fallback) if it is empty or too long, contains a web link, has no evidence, or if **none** of its quotes can be found word for word in the PDF pieces. Quotes that can't be found are dropped.
+   - **Pickup-rate guards:** the answer is sent back to the model once, with a correction, if:
+     - it contains a number that is in neither the question nor the PDF pieces (it calculated a total);
+     - it gives an item rate without saying per kg or per piece.
+   - **Unlisted items:** wording such as "is classified as" is rewritten in code to "is not listed by name… the closest category is…", with "The pickup agent confirms the category at pickup."
 7. **Buttons:** the button IDs the model chose are turned into labels and links from `data/navigation_routes.json`. If the model chose none, buttons are added for destinations the answer itself mentions (for example "daily quiz"). Max 3.
 8. **Finishing touch** (`backend/answer_style.py`): after every check has passed, one topic emoji is added at the start (for example 🪙 coins, 🚚 pickups, 💰 wallet, 🎯 quiz, 🎁 referrals, 📞 support) and streak tier lines get their medal (🥉 Bronze to 👑 Royal). Only objects and symbols, never faces. Small-talk replies have their own (👋, 🌱, 🌿).
-9. **Reply:** `{status, answer, navigation, active_document_id}`. The quotes (citations) are kept internal and not sent to the chat screen.
+9. **Reply:** `{status, answer, speech, navigation, active_document_id}`. `speech` is the ready-to-read version of the answer (`speech_text` in `backend/voice_service.py`):
+   - no emojis or list marks;
+   - "₹10" becomes "10 rupees", "kg" becomes "kilograms";
+   - the phone number is read digit by digit in groups, and the email as "info at karmaverse dot earth".
+
+   The quotes (citations) are kept internal and not sent to the chat screen.
 
 ### Back in the frontend
 
-The frontend checks the PDF didn't change while answering, shows the answer bubble and the buttons, and stores the exchange as history for the next question. Button links are `KARMAVERSE_WEB_URL` (https://karmaverse.earth) plus the page path.
+The frontend checks the PDF didn't change while answering, shows the answer bubble, a **Listen/Stop** button and the navigation buttons, and stores the exchange as history for the next question. Button links are `KARMAVERSE_WEB_URL` (https://karmaverse.earth) plus the page path. After a spoken question the answer is read aloud automatically.
 
 ### When something goes wrong
 
@@ -72,7 +88,70 @@ Failed exchanges are shown to the user but never sent back as history.
 
 ---
 
-## 3. How the FAQ PDF becomes searchable
+## 3. How a voice question is answered (M2)
+
+A voice question takes two steps, so the user sees the words that were heard before the answer:
+
+1. **`POST /voice/transcribe`**: the recording goes in, the heard words come back.
+2. **`POST /chat`**: the heard words are asked like a typed question, with the same user ID.
+
+### On the chat screen (`frontend/app.py`)
+
+- **The mic is Streamlit's own recorder** inside the chat box (`st.chat_input(accept_audio=True)`, 16 kHz WAV).
+- **The screen checks the length first:** under 1 s or over 31 s gets message 1 or 2 at once, with no backend call.
+- **The user's bubble** shows "🎤 Voice question…" and the bot shows "Listening…". Then the heard words replace it, labelled "You · spoken", and "Finding an answer…" appears.
+- **Read-aloud uses the browser's `speechSynthesis`:** Indian English first, then British, American, then any English, at normal speed. Long replies are read a few sentences at a time, because Chrome cuts long readings off.
+  - **When it reads by itself:** answers to spoken questions (and their error messages). Typed questions are only read on **Listen**.
+  - **When it stops:** on a mic tap, a new question or New chat.
+  - **The Listen/Stop buttons** are plain in-page buttons (a Streamlit button would reload the page and cut the voice off), one reply speaking at a time.
+- **A blocked microphone** gets our own message above the chat box, read aloud, next to Streamlit's own notice on the mic.
+- **The anonymous user ID** (`web-` plus a random ID) is kept in a `kv_uid` cookie for a year. It identifies nobody; the backend uses it for its per-user voice safeguards.
+
+### In the backend (`backend/voice_service.py`, `transcribe_question`)
+
+Checks run cheapest first, so most bad recordings are refused without using quota:
+
+| # | Check | Refusal code |
+|---|---|---|
+| 1 | User ID present (`X-User-Id` header, 8-64 letters, digits, `-` or `_`) | `missing_user_id` |
+| 2 | No unanswered voice question from this user. It is freed when `/chat` answers or fails, or after 2 minutes | `wait_for_answer` |
+| 3 | The bot has used less than 90% of the day's free voice allowance (Groq counts every request as at least 10 s) | `voice_daily_limit` |
+| 4 | At most 2 MB, checked while reading (`main.py`) | `too_large` |
+| 5 | WAV, WebM, OGG or M4A, judged by the file's first bytes (MP3 and 3GP are refused) | `unsupported_format` |
+| 6 | Decodes (PyAV) to 16 kHz mono; decoding stops as soon as it passes 31 s | `bad_audio`, `too_long` |
+| 7 | At least 1 s long | `too_short` |
+| 8 | Not silent (loudness) | `no_speech` |
+| 9 | A human voice (WebRTC speech detector: one unbroken stretch of at least 0.3 s) | `no_speech` |
+| 10 | Speech-to-text (`whisper-large-v3`, always told the speech is English, with a word hint of app words) | `voice_busy` on errors |
+| 11 | Whisper's own checks: its no-speech report, average word confidence at least -0.8, its known invented phrases ("Thank you."), its word hint repeated back, or the same 1-2 sounds repeated | `no_speech` |
+| 12 | Heard words capped at 500 characters | |
+
+Whisper always gets a clean 16 kHz mono WAV copy made from the decoded audio, whatever format came in.
+
+Why "always English": left to guess, Whisper wrote Hinglish in Urdu script. Told "English", it writes Hinglish in English letters or translates it into English (accepted 10 Dec 2026). Typed questions are always shown as typed.
+
+One log line per recording: the result code, format, length, size, and the measured numbers (`loud=`, `voice=`, `no_speech=`, `logprob=`, `compression=`, `words=`). The user appears only as an 8-character fingerprint, and the line never contains the audio or the heard words. A warning is logged once a user passes 50 recordings in a day.
+
+### Error messages
+
+The backend sends every refusal as `{"detail": {"code", "message", "speech"}}`, so every screen shows (and reads) the same text:
+
+| Code | HTTP | Message |
+|---|---|---|
+| `too_short`, `no_speech` | 422 | I didn't catch that. Please tap the mic and try again. |
+| `too_long` | 413 | That was longer than 30 seconds. Please ask your question again in a shorter way. |
+| `too_large` (413), `unsupported_format` (415), `bad_audio` (422), `missing_user_id` (400) | | Sorry, I couldn't use that recording. Please try again, or type your question. |
+| `wait_for_answer` | 409 | Please wait for the answer to your last question. |
+| `voice_busy` | 503 | Voice questions are busy right now. Please try again in a minute, or type your question. + the support contact |
+| `voice_daily_limit` | 503 | Voice questions are taking a break for today. Please type your question instead. |
+
+A blocked microphone never reaches the backend; each screen shows its own message for that.
+
+The website and app teams' guide is [`VOICE_INTEGRATION.md`](VOICE_INTEGRATION.md).
+
+---
+
+## 4. How the FAQ PDF becomes searchable
 
 `POST /documents/upload` (`pdf_service.py` → `chunking_service.py` → `embedding_service.py` → `vector_store.py`):
 
@@ -88,7 +167,7 @@ The `document_id` is a fingerprint (SHA-256) of the PDF's extracted text. Upload
 
 ---
 
-## 4. API reference
+## 5. API reference
 
 Interactive docs: http://localhost:8000/docs
 
@@ -96,6 +175,7 @@ Interactive docs: http://localhost:8000/docs
 |---|---|
 | `GET /health` | Is the backend running? Returns `{"status": "healthy"}` |
 | `POST /chat` | Ask a question (used by the chat screen) |
+| `POST /voice/transcribe` | Voice step 1: recording in (raw request body, `X-User-Id` header), heard words out |
 | `POST /documents/upload` | Upload and index a PDF (form field `file`) |
 | `GET /documents` | List indexed PDFs (name, pieces, pages, which is active) |
 | `POST /documents/{document_id}/activate` | Make a PDF the active one |
@@ -111,7 +191,8 @@ Interactive docs: http://localhost:8000/docs
     {"role": "user", "content": "..."},
     {"role": "assistant", "content": "..."}
   ],
-  "history_document_id": "64-character document_id or null"
+  "history_document_id": "64-character document_id or null",
+  "user_id": "optional anonymous ID, same as X-User-Id for voice"
 }
 ```
 
@@ -120,6 +201,7 @@ Response:
 {
   "status": "answered",
   "answer": "You can earn KarmaCoins by ...",
+  "speech": "You can earn KarmaCoins by ...",
   "navigation": [
     {"route_id": "daily_quiz", "label": "Play Daily Quiz", "url": "/Quiz"}
   ],
@@ -127,13 +209,15 @@ Response:
 }
 ```
 
-`status` is `answered` or `fallback`; `navigation` has 0-3 buttons.
+`status` is `answered` or `fallback`; `navigation` has 0-3 buttons; `speech` is the read-aloud text.
+
+`POST /voice/transcribe`: the recording itself is the request body (any content type), with the header `X-User-Id: <anonymous ID>`. It returns `{"text": "Ek kg jeans ke kitne coins milenge?", "seconds": 6.4}`; refusals are in section 3.
 
 > The document and debug routes have **no login**. That's acceptable for local testing only (Docker publishes the ports to your own computer only). They must be protected or switched off before the bot is put online.
 
 ---
 
-## 5. Navigation buttons
+## 6. Navigation buttons
 
 A button destination is currently defined in **three** places, which must match:
 
@@ -145,9 +229,18 @@ The model can only choose IDs from this list; anything else is ignored. Making t
 
 ---
 
-## 6. Settings
+## 7. Settings
 
-See [`.env.example`](../.env.example). Required: `GROQ_API_KEY`, `GROQ_MODEL`. Optional: `RAG_MIN_SCORE`, `GROQ_REASONING_EFFORT`, `SUPPORT_EMAIL`, `SUPPORT_PHONE`. `QDRANT_URL`, `API_URL` and `KARMAVERSE_WEB_URL` are set in `docker-compose.yml`.
+See [`.env.example`](../.env.example).
+
+- **Required:** `GROQ_API_KEY`, `GROQ_MODEL`.
+- **Optional:** `RAG_MIN_SCORE`, `CHAT_REASONING_EFFORT` (or the older `GROQ_REASONING_EFFORT`), `SUPPORT_EMAIL`, `SUPPORT_PHONE`.
+- **Provider switch:**
+  - `CHAT_PROVIDER`, `CHAT_API_KEY`, `CHAT_MODEL` and `CHAT_BASE_URL` set the answers' provider.
+  - `STT_PROVIDER`, `STT_API_KEY`, `STT_MODEL` and `STT_BASE_URL` set speech-to-text.
+  - Each provider is `groq` or `openai_compatible` (which needs a base URL). Missing lines fall back to the `GROQ_` ones.
+- **Voice tuning:** the `VOICE_*` lines in `.env.example`.
+- **Set in `docker-compose.yml`:** `QDRANT_URL`, `API_URL` and `KARMAVERSE_WEB_URL`.
 
 Main limits in the code:
 
@@ -158,21 +251,27 @@ Main limits in the code:
 | PDF pieces given to the model | 5 | `MAX_SOURCE_PASSAGES` |
 | Buttons per answer | 3 | `MAX_NAVIGATION_ACTIONS` |
 | Groq request | 60 s timeout, 3 automatic retries | `call_structured` |
+| Voice recording | 1-30 s (31 s with margin), 2 MB, WAV / WebM / OGG / M4A | `voice_service.py`, `frontend/app.py` |
+| Speech-to-text request | 30 s timeout, 2 automatic retries | `call_speech_to_text` |
+| Heard words | 500 characters | `MAX_TRANSCRIPT_CHARS` |
+| Daily voice guard | 90% of 2,000 requests or 28,800 audio seconds | `DailyVoiceUse` |
 | PDF upload | 10 MB, 100 pages | `pdf_service.py` |
 
 ---
 
-## 7. Tech stack
+## 8. Tech stack
 
-Python 3.12, FastAPI + Uvicorn, Streamlit (1.66 or newer), Groq Python SDK, Qdrant 1.19 (`qdrant-client` 1.19.1), FastEmbed 0.8.1 with `BAAI/bge-small-en-v1.5`, pypdf 6.19, Docker Compose.
+Python 3.12, FastAPI + Uvicorn, Streamlit 1.68.0, Groq Python SDK and OpenAI Python SDK 3.66.0 (for OpenAI-compatible providers), Qdrant 1.19 (`qdrant-client` 1.19.1), FastEmbed 0.8.1 with `BAAI/bge-small-en-v1.5`, pypdf 6.19, PyAV 19.0.2 (audio decoding), `webrtcvad-wheels` 2.0.14.post1 (speech detector), Docker Compose. Read-aloud uses the browser's built-in voice (no package).
 
 ---
 
-## 8. Before this goes online (not needed for local testing)
+## 9. Before this goes online (not needed for local testing)
 
 - Protect or remove the document and debug routes (admin key).
-- Per-user and overall question limits, so the free Groq quota can't be used up by one person.
-- Allow the website's address (CORS) if the website calls the API directly.
+- Per-user and overall question limits, so the free Groq quota can't be used up by one person (M3). Voice safeguards 5-7 belong here: one request at a time per user, a minimum gap and per-minute cap, and a daily cap per user.
+- An app key, HTTPS, and the website's address allowed (CORS) before the website or apps call the API directly (voice safeguard 10).
+- Shared counters (for example a small database) for the voice safeguards, so they survive restarts and work with more than one backend process (M4).
+- Fewer tokens per question (shorter prompts, fewer passages): one question uses about 7,000 of Groq's free 8,000 tokens per minute (M4).
 - A light "which PDF is active?" check instead of `GET /documents` on every question.
 - A production Docker setup (no auto-reload, no mounted source code) and pinned package versions.
 - Decide whether user questions should appear in the logs (privacy).

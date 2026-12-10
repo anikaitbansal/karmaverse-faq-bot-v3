@@ -8,7 +8,7 @@ Set the bot up first by following [`README.md`](../README.md) (sections 2 and 3)
 
 ## 1. Before you start: the free quota
 
-The bot uses Groq's free tier. With your own key you get roughly **40-50 questions per day**. Each question uses two AI calls.
+The bot uses Groq's free tier. With your own key and `openai/gpt-oss-120b` you get roughly **25-30 questions per day**, and about one question per minute. Each question uses two AI calls (about 7,000 tokens). Voice questions also use Groq's speech-to-text, which has its own, much larger free limit (about 2,000 recordings per day).
 
 - Use **your own** Groq key; don't share one key between testers.
 - When the quota runs out, the bot replies "The KarmaVerse assistant is busy right now…". That is expected, not a bug. It resets the next day.
@@ -98,7 +98,32 @@ A greeting with a real question (`Hi, how do I redeem coins?`) should get a norm
 - A very long question (over 500 characters) can't be typed past the limit.
 - **Phone size:** in Chrome or Edge press `Ctrl+Shift+I`, then `Ctrl+Shift+M`, and pick a phone. Nothing should overlap or be cut off, and there should be no sideways scrolling.
 
-### 2.8 Error handling
+### 2.8 Voice questions
+
+Use Chrome or Edge with a microphone and speakers or headphones. Tap **New chat** first.
+
+| Try this | You should see and hear |
+|---|---|
+| Tap the mic, ask "ek kg jeans ke liye kitne coins milenge", tap ✓ | "🎤 Voice question…" and "Listening…", then your words (marked **You · spoken**), then the answer "… 100 KarmaCoins (₹10) per kg", **read aloud automatically** |
+| An English question by voice ("how do I schedule a pickup") | Your words exactly, then the answer, read aloud |
+| While it's reading, tap **Stop**; then tap **Listen** | Reading stops; Listen replays from the start. Only one reply speaks at a time |
+| Type a question | **Not** read aloud by itself; Listen under the reply reads it |
+| Tap the mic and then ✓ straight away (under 1 s) | "I didn't catch that…", read aloud |
+| Record about 3 s of silence | "I didn't catch that…" |
+| Tap on the desk or laptop while recording | "I didn't catch that…" |
+| Mumble or make random sounds | "I didn't catch that…" |
+| Hold the mic near a TV or video with people talking | Their words, then "Sorry, I couldn't find an answer…" (not an answer about the TV) |
+| Record for more than 30 seconds | "That was longer than 30 seconds…", read aloud |
+| Start Listen on a long answer, then click **New chat** | Reading stops |
+| Block the mic (icon left of the web address, Microphone, Block), refresh, tap the mic | "Please allow the microphone for this site…" above the chat box, read aloud. Set it back to Allow afterwards |
+| While an answer is loading | The chat box and mic are locked |
+| A phone number in a spoken reply | Read digit by digit ("plus 9 1, 9 9 0 7 1, …"), not as big numbers |
+
+Known and accepted:
+- **Hinglish may show up translated:** a spoken Hinglish question may appear on screen translated into English rather than as you said it. The answer is the same.
+- **Earlier attempts stay on screen:** refused voice attempts show as "🎤 Voice question" with the reason, and stay on screen.
+
+### 2.9 Error handling
 
 - **Backend stopped:** run `docker compose stop backend`, ask a question, and you should get "I can't reach the KarmaVerse assistant right now…" with the support contact. Then run `docker compose start backend`.
 - **Quota used up:** you should get the "busy" message with the support contact (see section 1).
@@ -132,8 +157,10 @@ These are known and planned. Please don't report them as bugs, but do tell us if
 | It only knows the FAQ PDF | General questions (climate change, recycling tips, etc.) get the "couldn't find an answer" reply. Answering environment topics from general knowledge is planned. |
 | Chat history isn't saved | Refreshing the page or closing the tab loses the conversation. Saved history is planned. |
 | No question limits | One person can ask as many questions as the quota allows. Per-user limits are planned. |
-| No voice input or spoken answers | Planned. |
-| Replies are in English | Hindi and Hinglish questions are understood, but answers come in English. |
+| Replies are in English | Hindi and Hinglish questions (typed or spoken) are understood, but answers come in English. Spoken Hinglish may be shown translated into English. |
+| The read-aloud voice differs by device | Read-aloud uses your device's own voice, so it sounds different on each computer or phone. There's no voice choice inside the bot yet (planned). |
+| Voice counters reset on restart | The "one voice question at a time" lock and the daily voice guard are kept in memory, so restarting the backend resets them. |
+| Voice limits per user | Only one unanswered voice question at a time is enforced; speed and daily limits per user come with the planned question limits. |
 | No sign-up / login help mode | A guest version for the login page is planned. |
 | The list of button destinations is fixed | Six destinations: Wallet, Schedule Pickup, My Pickups, Store, Daily Quiz, Refer a Friend. |
 | Buttons open the live website | They go to https://karmaverse.earth, not to a test site. |
@@ -155,14 +182,14 @@ For each problem, send:
 
    ```powershell
    # Windows (PowerShell)
-   docker compose logs backend --since 15m | findstr /C:"RAG " /C:"Groq error" /C:"Navigation"
+   docker compose logs backend --since 15m | findstr /C:"RAG " /C:"Groq error" /C:"Navigation" /C:"Voice" /C:"speech-to-text"
    ```
    ```bash
    # Mac / Linux
-   docker compose logs backend --since 15m | grep -E "RAG |Groq error|Navigation"
+   docker compose logs backend --since 15m | grep -E "RAG |Groq error|Navigation|Voice|speech-to-text"
    ```
 
-   The `resolved_question` part shows how the bot understood the question, and `reason` (in "RAG fallback" lines) shows why it couldn't answer.
+   The `resolved_question` part shows how the bot understood the question, and `reason` (in "RAG fallback" lines) shows why it couldn't answer. For voice problems, the `Voice:` line shows the result code and the measured numbers (`loud=`, `voice=`, `logprob=`); it never contains the recording or the words heard.
 
 **Never send your `.env` file or your Groq key**, and check that screenshots don't show them.
 
