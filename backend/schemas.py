@@ -1,6 +1,10 @@
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
+# The anonymous ID each screen keeps for its user until login exists
+# (M2 safeguards; M3 and M5 use the same ID).
+USER_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
+
 
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
@@ -18,6 +22,13 @@ class ChatRequest(BaseModel):
     history_document_id: Optional[str] = Field(
         default=None,
         pattern=r"^[a-f0-9]{64}$",
+    )
+
+    # Optional for typed questions. After a voice question, sending it
+    # lets the user record the next question once this one is answered.
+    user_id: Optional[str] = Field(
+        default=None,
+        pattern=USER_ID_PATTERN,
     )
 
 
@@ -52,3 +63,20 @@ class RAGChatResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     navigation: list[NavigationAction] = Field(default_factory=list)
     active_document_id: Optional[str] = None
+
+
+class TranscribeResponse(BaseModel):
+    """What POST /voice/transcribe returns: the words the bot heard.
+    The screen shows them as the user's message and then sends them to
+    POST /chat like a typed question."""
+
+    text: str
+    seconds: float
+
+
+class VoiceErrorDetail(BaseModel):
+    """Sent as "detail" when a recording is refused."""
+
+    code: str
+    message: str
+    speech: str

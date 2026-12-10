@@ -1,0 +1,729 @@
+"""Voice questions (M2): check a recording, turn it into text, and make
+replies ready to be read aloud.
+
+Flow for a spoken question (two steps, decided 8 Dec 2026):
+1. The screen sends the recording to POST /voice/transcribe. This file
+   checks it and sends it to speech-to-text (Groq Whisper by default).
+   The heard words come back.
+2. The screen sends those words to the normal POST /chat, exactly like
+   a typed question.
+
+Checks on every recording, cheapest first, so most bad recordings are
+refused without using any quota:
+- the user ID is present, and the user has no unanswered voice question;
+- the whole bot has not used 90% of the day's free voice allowance;
+- the file is at most 2 MB (checked while reading, in main.py);
+- it is WAV, WebM, OGG or M4A, judged by its first bytes, not its name;
+- it decodes (PyAV), lasts 1 to 30 seconds (31 with the margin),
+  and is not silent.
+After speech-to-text: Whisper's own "no speech" report and a list of
+phrases Whisper is known to invent from near-silence.
+
+Privacy: the recording is kept in memory for this one request only. It
+is never written to disk, and only the heard words are returned.
+
+The speech-to-text provider is set in .env (STT_PROVIDER, STT_MODEL,
+STT_API_KEY, STT_BASE_URL); see llm_service.py. Nothing else in the bot
+talks to the speech provider.
+
+The per-user and daily counters live in memory, so they reset when the
+backend restarts and only work with one backend process. Shared
+counters for many processes belong to M4.
+"""
+
+import hashlib
+import io
+import logging
+import os
+import re
+import threading
+import time
+import wave
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import av
+import numpy as np
+
+from backend.llm_service import (
+    API_ERRORS,
+    STATUS_ERRORS,
+    GenerationUnavailableError,
+    make_client,
+    provider_label,
+    provider_settings,
+)
+from backend.schemas import USER_ID_PATTERN
+
+
+logger = logging.getLogger(__name__)
+
+# Uvicorn only prints its own INFO lines, so this file prints its voice
+# log lines (safeguard 9) itself.
+logger.setLevel(logging.INFO)
+
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(
+        logging.Formatter("%(levelname)s:     %(name)s: %(message)s")
+    )
+    logger.addHandler(_handler)
+    logger.propagate = False
+
+
+def env_number(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except ValueError:
+        logger.warning("%s is not a number; using %s", name, default)
+        return float(default)
+
+
+# --- Limits (decided 8 Dec 2026) -------------------------------------------
+
+MAX_AUDIO_BYTES = 2 * 1024 * 1024
+MIN_SECONDS = 1.0
+MAX_SECONDS = 30.0
+# A recording that runs a fraction over 30 seconds is still accepted.
+MAX_SECONDS_WITH_MARGIN = 31.0
+MAX_TRANSCRIPT_CHARS = 500
+WHISPER_TIMEOUT_SECONDS = 30
+WHISPER_RETRIES = 2
+
+# How long an unanswered voice question blocks the next recording, in
+# case the user leaves without asking it (safeguard 4).
+OPEN_QUESTION_SECONDS = 120
+
+# Groq's free daily voice limits (checked 8 Dec 2026) and the share of
+# them after which voice pauses for the day (safeguard 8). Groq bills
+# at least 10 seconds for every request, so short questions count as 10.
+DAILY_AUDIO_SECONDS = env_number("VOICE_DAILY_AUDIO_SECONDS", 28800)
+DAILY_REQUESTS = env_number("VOICE_DAILY_REQUESTS", 2000)
+DAILY_GUARD_SHARE = env_number("VOICE_DAILY_GUARD_PERCENT", 90) / 100
+MIN_BILLED_SECONDS = 10.0
+
+# A user with more voice questions than this in a day is flagged in the
+# log as unusual (safeguard 9). Nothing is blocked.
+USER_FLAG_PER_DAY = int(env_number("VOICE_USER_FLAG_PER_DAY", 50))
+
+# Silence and noise levels. To be tuned in M2 testing with real
+# recordings, so they can be changed in .env without a code change.
+# Loudness is in dBFS: 0 is the loudest possible, -60 is near silence.
+SPEECH_DBFS = env_number("VOICE_SPEECH_DBFS", -45)
+MIN_LOUD_SECONDS = env_number("VOICE_MIN_LOUD_SECONDS", 0.25)
+NO_SPEECH_PROB = env_number("VOICE_NO_SPEECH_PROB", 0.6)
+INVENTED_PHRASE_NO_SPEECH_PROB = env_number(
+    "VOICE_INVENTED_PHRASE_NO_SPEECH_PROB", 0.3
+)
+
+USER_ID = re.compile(USER_ID_PATTERN)
+
+# Whisper is always told the speech is English (decided 10 Dec 2026).
+# Left to guess, it wrote Hinglish in Urdu script. Told "English", it
+# writes Hinglish in English letters, which the bot already handles.
+WHISPER_LANGUAGE = "en"
+
+# Whisper's word hint: the app's own words, plus a short Hinglish
+# example in English letters, which nudges Whisper to write mixed
+# Hindi-English speech in English letters.
+WORD_HINT = (
+    "KarmaVerse, KarmaCoins, pickup, kabadi, quiz, streak, wallet, KYC, "
+    "e-waste, kg, kilo. Ek kg jeans ke liye kitne coins milenge? "
+    "Do kilo jeans."
+)
+
+# Phrases Whisper is known to invent from silence or noise. Dropped only
+# when Whisper itself is unsure there was speech, so a real, clearly
+# spoken "thank you" still gets the normal small-talk reply.
+INVENTED_PHRASES = {
+    "thank you", "thank you very much", "thanks", "thank you so much",
+    "thanks for watching", "thank you for watching",
+    "thanks for watching and see you next time",
+    "please subscribe", "subscribe", "like and subscribe",
+    "bye", "bye bye", "you", "so", "okay", "oh",
+    "music", "applause", "silence",
+    "dhanyavaad", "dhanyawad", "shukriya",
+}
+
+
+# --- Messages and error codes (subtopic 6) ---------------------------------
+
+SUPPORT_EMAIL = os.getenv("SUPPORT_EMAIL", "info@karmaverse.earth")
+SUPPORT_PHONE = os.getenv("SUPPORT_PHONE", "+91 99071 91928")
+
+MSG_DIDNT_CATCH = "I didn't catch that. Please tap the mic and try again."
+MSG_TOO_LONG = (
+    "That was longer than 30 seconds. Please ask your question again "
+    "in a shorter way."
+)
+MSG_UNUSABLE = (
+    "Sorry, I couldn't use that recording. Please try again, or type "
+    "your question."
+)
+MSG_BUSY = (
+    "Voice questions are busy right now. Please try again in a minute, "
+    "or type your question. For further guidance, please contact the "
+    f"KarmaVerse team at {SUPPORT_EMAIL} or call {SUPPORT_PHONE}."
+)
+MSG_DAILY_LIMIT = (
+    "Voice questions are taking a break for today. Please type your "
+    "question instead."
+)
+MSG_WAIT = "Please wait for the answer to your last question."
+# Message 8 ("You're asking very quickly...") comes with the M3 limits.
+
+# code: (HTTP status, message shown and read to the user)
+VOICE_ERRORS = {
+    "too_short": (422, MSG_DIDNT_CATCH),
+    "no_speech": (422, MSG_DIDNT_CATCH),
+    "too_long": (413, MSG_TOO_LONG),
+    "too_large": (413, MSG_UNUSABLE),
+    "unsupported_format": (415, MSG_UNUSABLE),
+    "bad_audio": (422, MSG_UNUSABLE),
+    "missing_user_id": (400, MSG_UNUSABLE),
+    "wait_for_answer": (409, MSG_WAIT),
+    "voice_daily_limit": (503, MSG_DAILY_LIMIT),
+    "voice_busy": (503, MSG_BUSY),
+}
+
+
+class VoiceError(Exception):
+    """A refusal with a code the website and apps can rely on."""
+
+    def __init__(self, code: str, log_detail: str = ""):
+        super().__init__(code)
+        self.code = code
+        self.status, self.message = VOICE_ERRORS[code]
+        self.log_detail = log_detail
+
+    def public(self) -> dict:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "speech": speech_text(self.message),
+        }
+
+
+# --- Safeguard 4: one unanswered voice question per user --------------------
+
+class OpenQuestions:
+    """A user may record again only after the last voice question was
+    asked and answered (or failed, or 2 minutes passed)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._since: dict[str, float] = {}
+
+    def start(self, user_id: str) -> None:
+        now = time.monotonic()
+
+        with self._lock:
+            for user, since in list(self._since.items()):
+                if now - since > OPEN_QUESTION_SECONDS:
+                    del self._since[user]
+
+            if user_id in self._since:
+                raise VoiceError("wait_for_answer")
+
+            self._since[user_id] = now
+
+    def keep_open(self, user_id: str) -> None:
+        # The 2 minutes count from when the heard words were sent back.
+        with self._lock:
+            self._since[user_id] = time.monotonic()
+
+    def release(self, user_id: str | None) -> None:
+        if user_id:
+            with self._lock:
+                self._since.pop(user_id, None)
+
+
+open_questions = OpenQuestions()
+
+
+# --- Safeguards 8 and 9: daily voice guard and per-user counts -------------
+
+class DailyVoiceUse:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._day = None
+        self.seconds = 0.0
+        self.requests = 0
+        self.per_user: dict[str, int] = {}
+
+    def _roll_over(self) -> None:
+        today = datetime.now(timezone.utc).date()
+
+        if today != self._day:
+            self._day = today
+            self.seconds = 0.0
+            self.requests = 0
+            self.per_user = {}
+
+    def count_user(self, user_id: str) -> int:
+        with self._lock:
+            self._roll_over()
+            self.per_user[user_id] = self.per_user.get(user_id, 0) + 1
+            return self.per_user[user_id]
+
+    def check(self) -> None:
+        with self._lock:
+            self._roll_over()
+
+            if (
+                self.seconds >= DAILY_AUDIO_SECONDS * DAILY_GUARD_SHARE
+                or self.requests >= DAILY_REQUESTS * DAILY_GUARD_SHARE
+            ):
+                raise VoiceError(
+                    "voice_daily_limit",
+                    f"used {self.seconds:.0f} s in {self.requests} requests",
+                )
+
+    def reserve(self, seconds: float) -> None:
+        # Counted before the call, so two calls at once can't both slip
+        # under the limit. A failed call still counts: Groq may bill it.
+        with self._lock:
+            self._roll_over()
+            self.seconds += max(seconds, MIN_BILLED_SECONDS)
+            self.requests += 1
+
+
+daily_use = DailyVoiceUse()
+
+
+def short_id(user_id: str | None) -> str:
+    # A short fingerprint, so the log can tell users apart without
+    # holding their ID.
+    if not user_id:
+        return "none"
+    return hashlib.sha256(user_id.encode()).hexdigest()[:8]
+
+
+def log_voice(
+    user_id: str | None,
+    result: str,
+    size: int,
+    audio_format: str | None = None,
+    seconds: float | None = None,
+    detail: str = "",
+) -> None:
+    logger.info(
+        "Voice: user=%s result=%s format=%s seconds=%s bytes=%d%s",
+        short_id(user_id),
+        result,
+        audio_format or "-",
+        f"{seconds:.1f}" if seconds is not None else "-",
+        size,
+        f" ({detail})" if detail else "",
+    )
+
+
+# --- Audio checks -----------------------------------------------------------
+
+# Our format name: (PyAV demuxer, file name sent to speech-to-text)
+FORMATS = {
+    "wav": "wav",
+    "webm": "matroska",
+    "ogg": "ogg",
+    "m4a": "mov",
+}
+
+
+def detect_format(data: bytes) -> str | None:
+    """Judge the format from the file's first bytes, never its name."""
+    head = data[:64]
+
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+
+    if head[:4] == b"\x1a\x45\xdf\xa3" and b"webm" in head:
+        return "webm"
+
+    if head[:4] == b"OggS":
+        return "ogg"
+
+    if head[4:8] == b"ftyp":
+        # MP4 audio (M4A). Android's old 3GP files use the same box but
+        # their brand starts with "3g"; Whisper can't read their AMR
+        # audio, so they are refused.
+        if head[8:10] == b"3g":
+            return None
+        return "m4a"
+
+    return None
+
+
+@dataclass
+class AudioInfo:
+    seconds: float
+    loud_seconds: float
+    wav_16k: bytes
+
+
+def decode_audio(data: bytes, audio_format: str) -> AudioInfo:
+    """Decode to 16 kHz mono (what Whisper uses anyway), measure the
+    length and how much of it is loud enough to be speech, and keep a
+    16 kHz WAV copy in memory to send to speech-to-text."""
+    rate = 16000
+    max_samples = int(MAX_SECONDS_WITH_MARGIN * rate) + 1
+    chunks = []
+    total = 0
+
+    try:
+        with av.open(
+            io.BytesIO(data),
+            format=FORMATS[audio_format],
+        ) as container:
+            if not container.streams.audio:
+                raise VoiceError("bad_audio", "no audio track")
+
+            stream = container.streams.audio[0]
+            resampler = av.AudioResampler(
+                format="s16",
+                layout="mono",
+                rate=rate,
+            )
+
+            for frame in container.decode(stream):
+                for out in resampler.resample(frame):
+                    samples = out.to_ndarray().reshape(-1)
+                    chunks.append(samples)
+                    total += samples.size
+
+                # Stop decoding as soon as it is clearly too long.
+                if total > max_samples:
+                    raise VoiceError("too_long", "over 31 s")
+
+            for out in resampler.resample(None):
+                samples = out.to_ndarray().reshape(-1)
+                chunks.append(samples)
+                total += samples.size
+
+    except VoiceError:
+        raise
+
+    except (av.FFmpegError, ValueError, IndexError, MemoryError) as error:
+        raise VoiceError("bad_audio", f"decode failed: {error}") from None
+
+    if total > max_samples:
+        raise VoiceError("too_long", "over 31 s")
+
+    if total == 0:
+        raise VoiceError("bad_audio", "no samples")
+
+    samples = np.concatenate(chunks).astype(np.int16)
+    seconds = samples.size / rate
+
+    # Loudness of each 30 ms window, in dBFS.
+    window = int(0.03 * rate)
+    usable = samples[: samples.size - samples.size % window]
+
+    if usable.size:
+        frames = usable.reshape(-1, window).astype(np.float64) / 32768.0
+        rms = np.sqrt(np.mean(frames ** 2, axis=1))
+        dbfs = 20 * np.log10(np.maximum(rms, 1e-10))
+        loud_seconds = float(np.sum(dbfs > SPEECH_DBFS)) * 0.03
+    else:
+        loud_seconds = 0.0
+
+    buffer = io.BytesIO()
+
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(rate)
+        wav_file.writeframes(samples.tobytes())
+
+    return AudioInfo(
+        seconds=seconds,
+        loud_seconds=loud_seconds,
+        wav_16k=buffer.getvalue(),
+    )
+
+
+# --- Speech to text ---------------------------------------------------------
+
+def as_dict(result) -> dict:
+    if isinstance(result, dict):
+        return result
+
+    if hasattr(result, "model_dump"):
+        return result.model_dump()
+
+    return {"text": getattr(result, "text", "") or ""}
+
+
+def call_speech_to_text(wav_16k: bytes) -> dict:
+    try:
+        settings = provider_settings("stt")
+    except GenerationUnavailableError as error:
+        logger.error("Speech-to-text settings problem: %s", error)
+        raise VoiceError("voice_busy", "settings") from None
+
+    client = make_client(
+        settings,
+        timeout=WHISPER_TIMEOUT_SECONDS,
+        max_retries=WHISPER_RETRIES,
+    )
+
+    try:
+        result = client.audio.transcriptions.create(
+            model=settings["model"],
+            file=("question.wav", wav_16k, "audio/wav"),
+            prompt=WORD_HINT,
+            language=WHISPER_LANGUAGE,
+            response_format="verbose_json",
+            temperature=0,
+        )
+
+    except STATUS_ERRORS as error:
+        body = ""
+        try:
+            body = error.response.text[:300]
+        except Exception:
+            pass
+        logger.warning(
+            "%s speech-to-text error: status=%s body=%s",
+            provider_label(settings),
+            error.status_code,
+            body,
+        )
+        raise VoiceError(
+            "voice_busy", f"HTTP {error.status_code}"
+        ) from None
+
+    except API_ERRORS as error:
+        logger.warning(
+            "%s speech-to-text unreachable or timed out: %s",
+            provider_label(settings),
+            error,
+        )
+        raise VoiceError("voice_busy", "unreachable") from None
+
+    return as_dict(result)
+
+
+def comparable(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
+
+
+def heard_words(result: dict) -> str:
+    """The heard words, or VoiceError("no_speech") when Whisper most
+    likely heard only silence or noise."""
+    text = " ".join((result.get("text") or "").split())
+    segments = result.get("segments") or []
+
+    if not comparable(text):
+        raise VoiceError("no_speech", "empty transcript")
+
+    def number(segment, key, default):
+        value = segment.get(key) if isinstance(segment, dict) else None
+        return value if isinstance(value, (int, float)) else default
+
+    no_speech = [number(s, "no_speech_prob", 0.0) for s in segments]
+    logprob = [number(s, "avg_logprob", 0.0) for s in segments]
+
+    # Whisper's own rule of thumb: high "no speech" and low confidence.
+    if segments and all(
+        ns > NO_SPEECH_PROB and lp < -1.0
+        for ns, lp in zip(no_speech, logprob)
+    ):
+        raise VoiceError("no_speech", "Whisper reported no speech")
+
+    words = comparable(text)
+
+    if (
+        words in INVENTED_PHRASES
+        and max(no_speech, default=0.0) >= INVENTED_PHRASE_NO_SPEECH_PROB
+    ):
+        raise VoiceError("no_speech", f"invented phrase: {text!r}")
+
+    # On silence Whisper sometimes repeats its own word hint back. The
+    # list of app words is checked, not the Hinglish example, because a
+    # user may well ask exactly that question.
+    if "kabadi quiz streak" in words:
+        raise VoiceError("no_speech", "word hint repeated")
+
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        cut = text[:MAX_TRANSCRIPT_CHARS]
+        text = cut.rsplit(" ", 1)[0] if " " in cut else cut
+
+    return text
+
+
+def transcribe_question(data: bytes, user_id: str | None) -> dict:
+    """Check one recording and return the heard words.
+
+    Raises VoiceError with a code for every refusal. Logs one line per
+    recording (safeguard 9) without any audio or heard words.
+    """
+    audio_format = None
+    seconds = None
+
+    if not user_id or not USER_ID.match(user_id):
+        log_voice(user_id, "missing_user_id", len(data))
+        raise VoiceError("missing_user_id")
+
+    count = daily_use.count_user(user_id)
+
+    if count == USER_FLAG_PER_DAY + 1:
+        logger.warning(
+            "Voice: unusual use, user=%s has sent over %d recordings today",
+            short_id(user_id),
+            USER_FLAG_PER_DAY,
+        )
+
+    try:
+        open_questions.start(user_id)
+    except VoiceError as error:
+        log_voice(user_id, error.code, len(data))
+        raise
+
+    try:
+        daily_use.check()
+
+        audio_format = detect_format(data)
+
+        if audio_format is None:
+            raise VoiceError("unsupported_format", repr(data[:12]))
+
+        info = decode_audio(data, audio_format)
+        seconds = info.seconds
+
+        if info.seconds < MIN_SECONDS:
+            raise VoiceError("too_short")
+
+        if info.loud_seconds < MIN_LOUD_SECONDS:
+            raise VoiceError(
+                "no_speech", f"silent, loud for {info.loud_seconds:.2f} s"
+            )
+
+        daily_use.reserve(info.seconds)
+        result = call_speech_to_text(info.wav_16k)
+        text = heard_words(result)
+
+    except VoiceError as error:
+        open_questions.release(user_id)
+        log_voice(
+            user_id,
+            error.code,
+            len(data),
+            audio_format,
+            seconds,
+            error.log_detail,
+        )
+        raise
+
+    except Exception:
+        open_questions.release(user_id)
+        logger.exception("Voice transcription failed")
+        raise VoiceError("voice_busy", "unexpected error") from None
+
+    open_questions.keep_open(user_id)
+    log_voice(
+        user_id,
+        "ok",
+        len(data),
+        audio_format,
+        seconds,
+        f"language={result.get('language') or '-'}",
+    )
+
+    return {
+        "text": text,
+        "seconds": round(info.seconds, 1),
+    }
+
+
+# --- Ready-to-read text (subtopic 2, Step E) --------------------------------
+
+EMOJI = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"   # pictures, faces, objects, flags
+    "\U0001FB00-\U0001FBFF"
+    "⌀-⏿"           # clocks, hourglass
+    "☀-➿"           # symbols, ticks, crosses, recycling sign
+    "⬀-⯿"           # stars, arrows used as emojis
+    "︎️‍⃣"
+    "\U000E0000-\U000E007F"
+    "]+"
+)
+LIST_MARK = re.compile(r"^\s*(?:[-*•▪◦]|\d{1,2}[.)])\s+")
+EMAIL = re.compile(r"\b([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)\b")
+WEB_ADDRESS = re.compile(r"(?:https?://)?(?:www\.)?\b([\w-]+)\.(earth|com|in|org|net|app)\b(/\S*)?", re.I)
+PHONE_IN = re.compile(r"\+91[\s-]?(\d{5})[\s-]?(\d{5})\b")
+RUPEES = re.compile(r"(?:₹|\bRs\.?|\bINR)\s?(\d[\d,]*(?:\.\d+)?)", re.I)
+KG_AMOUNT = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s?kgs?\b", re.I)
+NUMBER_RANGE = re.compile(r"\b(\d{1,3})\s?[-–]\s?(\d{1,3})\b")
+
+
+def say_rupees(match: re.Match) -> str:
+    amount = match.group(1)
+    value = float(amount.replace(",", ""))
+
+    if 0 < value < 1:
+        return f"{round(value * 100)} paise"
+
+    return f"{amount} rupee" if value == 1 else f"{amount} rupees"
+
+
+def say_kilograms(match: re.Match) -> str:
+    amount = match.group(1)
+    unit = "kilogram" if amount == "1" else "kilograms"
+    return f"{amount} {unit}"
+
+
+def say_web_address(match: re.Match) -> str:
+    return f"{match.group(1)} dot {match.group(2).lower()}"
+
+
+def speech_text(answer: str) -> str:
+    """The reply as it should be spoken, the same on every screen:
+    no emojis or list marks, rupees, kilograms, the phone number and
+    the email said the way people say them."""
+    text = answer or ""
+
+    # Odd spaces and hyphens from the model or the PDF.
+    text = re.sub("[    ]", " ", text)
+    text = re.sub("[‐‑‒]", "-", text)
+
+    text = EMAIL.sub(
+        lambda m: f"{m.group(1)} at {m.group(2).replace('.', ' dot ')}",
+        text,
+    )
+    text = WEB_ADDRESS.sub(say_web_address, text)
+    text = PHONE_IN.sub(r"plus 91, \1, \2", text)
+    text = RUPEES.sub(say_rupees, text)
+    text = KG_AMOUNT.sub(say_kilograms, text)
+    text = re.sub(r"\bkgs?\b", "kilogram", text, flags=re.I)
+    text = NUMBER_RANGE.sub(r"\1 to \2", text)
+
+    text = re.sub(r"\s*(?:→|->|>)\s*", ", then ", text)
+    text = re.sub(r"\s+/\s+", ", or ", text)
+    text = re.sub(r"(?<=[a-z])/(?=[a-z])", " or ", text, flags=re.I)
+    text = re.sub(r"\s*=\s*", " equals ", text)
+    text = text.replace("&", " and ")
+    text = re.sub(r"\be\.g\.,?", "for example", text, flags=re.I)
+    text = re.sub(r"[*`#_]", "", text)
+    text = EMOJI.sub(" ", text)
+
+    sentences = []
+
+    for line in text.splitlines():
+        line = LIST_MARK.sub("", line)
+        line = " ".join(line.split()).strip(" ,;")
+
+        if not line:
+            continue
+
+        if line.endswith(":"):
+            line = line[:-1] + "."
+        elif line[-1] not in ".!?":
+            line += "."
+
+        sentences.append(line)
+
+    spoken = " ".join(sentences)
+    spoken = re.sub(r"\s+([,.!?])", r"\1", spoken)
+    spoken = re.sub(r"\(\s+", "(", spoken)
+    return re.sub(r"\.{2,}", ".", spoken)

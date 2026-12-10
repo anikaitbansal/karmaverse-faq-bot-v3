@@ -4,8 +4,10 @@ from typing import Literal
 from fastapi import (
     FastAPI,
     File,
+    Header,
     HTTPException,
     Path,
+    Request,
     UploadFile,
 )
 from pydantic import BaseModel
@@ -27,8 +29,18 @@ from backend.retrieval_service import retrieve_chunks
 from backend.schemas import (
     ChatRequest,
     NavigationAction,
+    TranscribeResponse,
+    VoiceErrorDetail,
 )
 from backend.vector_store import index_pdf_document
+from backend.voice_service import (
+    MAX_AUDIO_BYTES,
+    VoiceError,
+    log_voice,
+    open_questions,
+    speech_text,
+    transcribe_question,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -39,6 +51,9 @@ class PublicChatResponse(BaseModel):
 
     status: Literal["answered", "fallback"]
     answer: str
+    # The answer as it should be read aloud: no emojis or list marks,
+    # rupees, kilograms, phone and email said the way people say them.
+    speech: str = ""
     navigation: list[NavigationAction] = []
     active_document_id: str | None = None
 
@@ -49,7 +64,7 @@ app = FastAPI(
         "PDF indexing, document controls, "
         "retrieval and document-grounded answers."
     ),
-    version="1.5.0",
+    version="1.6.0",
 )
 
 
@@ -204,7 +219,7 @@ def run_rag_answer(
     request: ChatRequest,
 ) -> dict:
     try:
-        return answer_from_active_pdf(
+        result = answer_from_active_pdf(
             question=request.message,
             history=[
                 item.model_dump()
@@ -214,6 +229,8 @@ def run_rag_answer(
                 request.history_document_id
             ),
         )
+        result["speech"] = speech_text(result["answer"])
+        return result
 
     except GenerationUnavailableError as error:
         raise HTTPException(
@@ -246,6 +263,11 @@ def run_rag_answer(
             ),
         ) from None
 
+    finally:
+        # The question was answered (or failed), so this user may record
+        # the next voice question (safeguard 4).
+        open_questions.release(request.user_id)
+
 
 @app.post(
     "/chat",
@@ -258,6 +280,7 @@ def chat(request: ChatRequest):
     return {
         "status": result["status"],
         "answer": result["answer"],
+        "speech": result["speech"],
         "navigation": result.get("navigation") or [],
         "active_document_id": result.get(
             "active_document_id"
@@ -270,3 +293,65 @@ def debug_answer(request: ChatRequest):
     # Internal development endpoint: includes validated citations
     # and the fallback reason.
     return run_rag_answer(request)
+
+
+async def read_audio(request: Request) -> bytes:
+    """Read the recording, stopping at 2 MB so a huge upload can't tie
+    up the backend. Kept in memory only; never written to disk."""
+    declared = request.headers.get("content-length", "")
+
+    if declared.isdigit() and int(declared) > MAX_AUDIO_BYTES:
+        raise VoiceError("too_large", f"declared {declared} bytes")
+
+    data = bytearray()
+
+    async for chunk in request.stream():
+        data.extend(chunk)
+
+        if len(data) > MAX_AUDIO_BYTES:
+            raise VoiceError("too_large", "over 2 MB")
+
+    return bytes(data)
+
+
+@app.post(
+    "/voice/transcribe",
+    response_model=TranscribeResponse,
+    responses={
+        400: {"model": VoiceErrorDetail},
+        409: {"model": VoiceErrorDetail},
+        413: {"model": VoiceErrorDetail},
+        415: {"model": VoiceErrorDetail},
+        422: {"model": VoiceErrorDetail},
+        503: {"model": VoiceErrorDetail},
+    },
+)
+async def voice_transcribe(
+    request: Request,
+    x_user_id: str | None = Header(default=None),
+):
+    """Step 1 of a voice question: the recording (WAV, WebM, OGG or M4A,
+    1 to 30 seconds, at most 2 MB) is sent as the raw request body, with
+    the user's anonymous ID in the X-User-Id header. Returns the heard
+    words. Step 2 is the normal POST /chat with those words and the same
+    user_id. Refusals come back as {"detail": {code, message, speech}}."""
+    size = 0
+
+    try:
+        audio = await read_audio(request)
+        size = len(audio)
+
+        return await run_in_threadpool(
+            transcribe_question,
+            audio,
+            x_user_id,
+        )
+
+    except VoiceError as error:
+        if error.code == "too_large":
+            log_voice(x_user_id, error.code, size, detail=error.log_detail)
+
+        raise HTTPException(
+            status_code=error.status,
+            detail=error.public(),
+        ) from None

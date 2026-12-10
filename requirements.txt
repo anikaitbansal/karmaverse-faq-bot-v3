@@ -9,3 +9,4 @@ qdrant-client==1.19.1
 fastembed==0.8.1
 pypdf==6.19.0
 python-multipart==0.0.32
+av==19.0.2
