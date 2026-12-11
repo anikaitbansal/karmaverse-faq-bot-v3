@@ -31,12 +31,15 @@ If step 2 is refused, show the refusal message as the bot's reply and read its `
 
 ## 2. The anonymous user ID
 
-Each device keeps one random ID, used by the bot's per-user voice safeguards (one unanswered voice question at a time; later, speed and daily limits).
+Each device keeps one random ID, used by the bot's per-user limits (M3): one question at a time, 2 seconds after an answer, 6 questions and 6 recordings a minute, 100 of each a day (India time).
+
+At integration this anonymous ID is replaced by the user's account, taken from the verified login token on the bot's side (the method is still to be agreed with the team). Until then, use the anonymous ID below.
 
 - **Format:** 8 to 64 characters, only letters, digits, `-` and `_`. For example `app-3f9c2a…` or `web-…` plus a random UUID without dashes.
 - **Keep it:** in local storage on the website, and in secure or async storage in the apps. Make a new one only if none is stored.
 - **It identifies nobody.** Don't use the user's account ID, phone or email. The bot logs only an 8-character fingerprint of it.
-- **Send it:** in the `X-User-Id` header to `/voice/transcribe`, and as `user_id` to `/chat`. Sending it to `/chat` is what unlocks the mic for the user's next voice question.
+- **Send it:** in the `X-User-Id` header to `/voice/transcribe`, and as `user_id` to `/chat`. **`user_id` is required on `/chat`** (without it: `400 missing_user_id`). Sending it to `/chat` is also what unlocks the mic for the user's next voice question.
+- **Request size:** `/chat` refuses requests over 128 KB (`413 request_too_large`) and earlier chat over 12,000 characters in total (422). Send at most the last 20 messages.
 
 ---
 
@@ -122,6 +125,8 @@ Website notes:
 | 5 | `voice_busy` | 503 | Voice questions are busy right now. Please try again in a minute, or type your question. For further guidance, please contact the KarmaVerse team at info@karmaverse.earth or call +91 99071 91928. |
 | 6 | `voice_daily_limit` | 503 | Voice questions are taking a break for today. Please type your question instead. |
 | 7 | `wait_for_answer` | 409 | Please wait for the answer to your last question. |
+| 8 | `too_fast` | 429 | You're asking very quickly. Please wait a few seconds and try again. |
+| 9 | `daily_limit` | 429 | You've reached today's limit of questions. Please come back tomorrow. |
 
 `no_speech` covers silence, background noise, tapping, mumbling and the phrases Whisper is known to invent from noise. Most of these are refused before any quota is used.
 
@@ -129,7 +134,17 @@ Website notes:
 - **Website:** "Please allow the microphone for this site to ask by voice, or type your question."
 - **Apps:** "Please allow microphone access for KarmaVerse in your phone's settings to ask by voice, or type your question."
 
-For `/chat` errors the existing messages stay as they are ("The KarmaVerse assistant is busy right now…" with the support contact).
+`/chat` refuses in the same `{"detail": {"code", "message", "speech"}}` shape for these codes, so the same handling works for typed questions:
+
+| Code | HTTP | Message |
+|---|---|---|
+| `missing_user_id` | 400 | Sorry, I couldn't send that. Please refresh the page and try again. |
+| `wait_for_answer` | 409 | Please wait for the answer to your last question. |
+| `too_fast` | 429 | You're asking very quickly. Please wait a few seconds and try again. |
+| `daily_limit` | 429 | You've reached today's limit of questions. Please come back tomorrow. |
+| `request_too_large` | 413 | Sorry, that message is too long to send. |
+
+For other `/chat` errors (503 and 502, whose `detail` is plain text) the existing messages stay as they are ("The KarmaVerse assistant is busy right now…" with the support contact). Show `detail.message` whenever `detail` is an object with a `message`.
 
 ---
 
@@ -143,7 +158,8 @@ For `/chat` errors the existing messages stay as they are ("The KarmaVerse assis
 
 ## 7. Checklist before release
 
-- [ ] **User ID:** a random anonymous ID is stored once per device and sent with both calls.
+- [ ] **User ID:** a random anonymous ID is stored once per device and sent with both calls (required on `/chat`).
+- [ ] **Limit messages:** `detail.message` shown (and `speech` read after a spoken question) for 400, 409, 413 and 429 from both calls.
 - [ ] **Recording:** 1-30 s, stops at 30 s, length checked before sending, sent as the raw body.
 - [ ] **Heard words:** shown as the user's message before the answer.
 - [ ] **Auto-read:** after spoken questions only; reading stops on mic tap, new question and new chat.

@@ -18,6 +18,13 @@ from backend.llm_service import (
 )
 from backend.answer_style import style_answer
 from backend.retrieval_service import retrieve_chunks
+from backend.saved_answers import (
+    find_saved_answer,
+    tidy_question,
+    has_personal_details,
+    is_item_rate,
+    save_answer,
+)
 from backend.small_talk import small_talk_reply
 
 
@@ -409,6 +416,12 @@ Evidence rules:
 - Do not paraphrase evidence quotes.
 - Do not combine excerpts from different passages into one quote.
 - If multiple passages are needed, provide separate evidence items.
+- Every quote is checked word for word against the passages. One quote
+  that isn't found exactly makes the whole answer rejected.
+- Every number in your answer (coins, rupees, days, times, counts, phone
+  digits) must appear in one of your evidence quotes. Quote each line or
+  list item you take a number from; a whole list can be one continuous
+  quote.
 
 Recent conversation only explains the current question; it is not evidence.
 Only source_passages support factual claims.
@@ -488,7 +501,10 @@ KarmaVerse vocabulary (use the term on the right):
 - coins, karma coins, points, XP, credits, rewards, karma
   -> KarmaCoins
 - get / collect / win / farm coins -> earn KarmaCoins
-- spend / use / buy with coins -> redeem KarmaCoins in the store
+- spend / use / buy / shop with coins, or the store named
+  -> redeem KarmaCoins in the store
+- redeem, with no spending, buying, shopping or store mentioned
+  -> redeem KarmaCoins (keep exactly that; never add "in the store")
 - withdraw, payout, cash out, convert my coins to money or rupees,
   get my money, transfer to bank or UPI -> cash out KarmaCoins from the wallet
 - balance, how many coins do I have, how much money do I have
@@ -973,6 +989,43 @@ def quote_found_in(quote: str, passage_text: str) -> bool:
     )
 
 
+# M3 item 7 (decided 10 Dec 2026): every evidence quote must be found in
+# the passages, and every number in the answer must appear in a quote that
+# was found. List numbering at the start of a line ("1. Open ...") is not
+# a fact, so it doesn't count.
+LIST_MARK_NUMBER = re.compile(r"(?m)^\s*\d{1,2}[.)]\s+")
+
+
+def evidence_problems(
+    evidence_items: list[Evidence],
+    source_map: dict,
+    answer: str,
+    question: str,
+) -> tuple[list[str], set[str]]:
+    """Returns (quotes not found in any passage, answer numbers that no
+    found quote or the question contains)."""
+    unmatched = []
+    matched = []
+
+    for evidence in evidence_items:
+        quote = comparable_text(evidence.quote)
+
+        if len(quote) < 10:
+            continue
+
+        if any(
+            quote_found_in(quote, comparable_text(chunk["text"]))
+            for chunk in source_map.values()
+        ):
+            matched.append(evidence.quote)
+        else:
+            unmatched.append(evidence.quote)
+
+    answer_numbers = numbers_in(LIST_MARK_NUMBER.sub("", answer or ""))
+    proven = numbers_in(" ".join(matched + [question]))
+    return unmatched, answer_numbers - proven
+
+
 def build_citations(
     evidence_items: list[Evidence],
     source_map: dict,
@@ -1185,6 +1238,7 @@ def answer_from_active_pdf(
     question: str,
     history: list[dict] | None = None,
     history_document_id: str | None = None,
+    use_saved_answers: bool = False,
 ) -> dict:
     question = question.strip()
 
@@ -1233,6 +1287,20 @@ def answer_from_active_pdf(
     ):
         usable_history.pop(0)
 
+    # M3 item 11 (backend/saved_answers.py): only /chat reuses answers; the
+    # /debug routes and the test script always ask the AI.
+    reuse_allowed = use_saved_answers and not has_personal_details(question)
+    first_question = not usable_history
+    level_1_text = tidy_question(question)
+
+    # Level 1: the first question in a chat, asked word for word before.
+    # No Groq call at all.
+    if reuse_allowed and first_question:
+        saved = find_saved_answer(1, current_document_id, level_1_text)
+
+        if saved:
+            return saved
+
     try:
         standalone_question = rewrite_followup(
             question,
@@ -1248,6 +1316,31 @@ def answer_from_active_pdf(
     # mic): the fallback reply, with no search and no answer call.
     if OFF_TOPIC.fullmatch(standalone_question.strip()):
         return fallback("off_topic", current_document_id)
+
+    # Level 2: the stand-alone question (any language, first question or
+    # follow-up) was answered before. Never for item rates (guard 3).
+    level_2_text = tidy_question(standalone_question)
+    level_2_allowed = (
+        reuse_allowed
+        and not has_personal_details(standalone_question)
+        and not is_item_rate(standalone_question)
+    )
+
+    if level_2_allowed:
+        saved = find_saved_answer(2, current_document_id, level_2_text)
+
+        if saved:
+            # A new chat's wording that matched here is saved at level 1
+            # too, so the same words next time need no Groq call at all.
+            if first_question:
+                save_answer(
+                    1,
+                    current_document_id,
+                    level_1_text,
+                    {**saved, "reason": None},
+                )
+
+            return saved
 
     sub_questions = split_questions(standalone_question)
 
@@ -1350,6 +1443,10 @@ def answer_from_active_pdf(
         )
     )
 
+    # Filled when the first answer needs a correction; such answers are
+    # shown but never saved (item 11, guard 1).
+    corrections = []
+
     try:
         generated = call_structured(
             SYSTEM_PROMPT,
@@ -1366,6 +1463,15 @@ def answer_from_active_pdf(
             else set()
         )
         no_unit = answered and rate_without_unit(generated.answer)
+        unmatched_quotes, unproven_numbers = (
+            evidence_problems(
+                generated.evidence, source_map, generated.answer, question
+            )
+            if answered
+            else ([], set())
+        )
+        # Numbers the calculation check already covers aren't repeated.
+        unproven_numbers -= calculated
         passages_text = " ".join(passage["text"] for passage in source_passages)
         missing_item = unlisted_item(standalone_question, passages_text)
         not_told_unlisted = (
@@ -1377,7 +1483,6 @@ def answer_from_active_pdf(
         # The model sometimes multiplies anyway (for example 5.2 kg x 100),
         # or copies a bare rate line without "per kg". Ask once more with a
         # correction; this costs one extra call only when it happens.
-        corrections = []
 
         if calculated:
             logger.warning(
@@ -1405,6 +1510,32 @@ def answer_from_active_pdf(
                 "sentence with the item, KarmaCoins and the unit from the "
                 "passage, for example \"Jeans earn 100 KarmaCoins (₹10) "
                 "per kg.\""
+            )
+
+        if unmatched_quotes:
+            logger.warning(
+                "Evidence not found in the passages; asking the model once "
+                "more: %r",
+                [quote[:120] for quote in unmatched_quotes],
+            )
+            corrections.append(
+                "These evidence quotes were not found word for word in "
+                "source_passages: "
+                + "; ".join(repr(quote[:200]) for quote in unmatched_quotes)
+                + ". Copy every quote exactly from one passage."
+            )
+
+        if unproven_numbers:
+            logger.warning(
+                "Answer numbers not in its evidence quotes %s; asking the "
+                "model once more",
+                sorted(unproven_numbers),
+            )
+            corrections.append(
+                "These numbers in your answer are not in any of your "
+                f"evidence quotes: {', '.join(sorted(unproven_numbers))}. "
+                "Add an exact evidence quote for each line you took a "
+                "number from, or leave the number out."
             )
 
         # 10 Dec 2026: an oven got "Other large appliances 15,000 ..."
@@ -1462,7 +1593,10 @@ def answer_from_active_pdf(
         " ".join(passage["text"] for passage in source_passages),
     )
 
+    code_fixed_answer = False
+
     if missing_item and "not listed by name" not in answer.lower():
+        code_fixed_answer = True
         answer = (
             f"{missing_item[:1].upper()}{missing_item[1:]} is not listed by "
             f"name in the KarmaVerse rates. {answer}"
@@ -1495,6 +1629,22 @@ def answer_from_active_pdf(
 
     if not citations:
         return fallback("unverified_evidence", active_id)
+
+    # M3 item 7: after the one retry, an answer with any quote that isn't
+    # in the PDF, or a number that no found quote contains, isn't shown.
+    unmatched_quotes, unproven_numbers = evidence_problems(
+        generated.evidence, source_map, answer, question
+    )
+
+    if unmatched_quotes:
+        return fallback("unverified_evidence", active_id)
+
+    if unproven_numbers:
+        logger.warning(
+            "Answer numbers not in its evidence quotes: %s",
+            sorted(unproven_numbers),
+        )
+        return fallback("unproven_numbers", active_id)
 
     navigation = build_navigation(
         generated.route_ids,
@@ -1541,7 +1691,7 @@ def answer_from_active_pdf(
     # after every check, so it never affects what was verified.
     answer = style_answer(answer, standalone_question)
 
-    return {
+    result = {
         "status": "answered",
         "answer": answer,
         "citations": citations,
@@ -1549,3 +1699,14 @@ def answer_from_active_pdf(
         "active_document_id": active_id,
         "reason": None,
     }
+
+    # Item 11: save only answers that were right on the first try (no
+    # correction, no code fix). Level 2 never saves item rates.
+    if reuse_allowed and not corrections and not code_fixed_answer:
+        if first_question:
+            save_answer(1, active_id, level_1_text, result)
+
+        if level_2_allowed and not is_item_rate(standalone_question, answer):
+            save_answer(2, active_id, level_2_text, result)
+
+    return result

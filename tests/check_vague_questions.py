@@ -43,7 +43,7 @@ GROUPS = {
     "money": "Money and rates: item value, coin value, cash-out, balance",
     "items": "Unlisted items and number words (Hinglish, Hindi script)",
     "offtopic": "Off-topic messages and small talk",
-    "earning": "Earning coins and pickups",
+    "earning": "Earning and redeeming coins, pickups",
     "quiz": "Quiz, referral and the app",
     "followups": "Follow-up questions and tester tickets",
 }
@@ -134,6 +134,12 @@ CASES = [
      "routes": {"my_pickups"}},
     {"group": "earning", "q": "when can i cancel booking?", "expect": "answered",
      "routes": {"my_pickups"}},
+    # 11 Dec 2026: a plain "redeem" means the Wallet (coins to money), not
+    # the store. The rewrite used to add "in the store".
+    {"group": "earning", "q": "How do I redeem my karma coins?", "expect": "answered",
+     "routes": {"wallet"}, "contains": ["wallet"]},
+    {"group": "earning", "q": "can i buy something with my coins", "expect": "answered",
+     "routes": {"store"}},
 
     # --- 5. Quiz, referral and the app ---
     {"group": "quiz", "q": "quiz?", "expect": "answered", "routes": {"daily_quiz"}},
@@ -231,6 +237,13 @@ def ask(case, document_id):
             return call("POST", "/debug/answer", body)
         except urllib.error.HTTPError as error:
             detail = error.read().decode(errors="replace")[:200]
+
+            if error.code == 404:
+                sys.exit(
+                    "The test routes are switched off. Add DEBUG_ROUTES=true "
+                    "to .env, then run: docker compose up -d "
+                    "--force-recreate backend"
+                )
 
             # 503 is usually the Groq per-minute limit: wait and retry.
             if error.code == 503 and attempt < 2:

@@ -1,7 +1,10 @@
 import logging
+import os
+import secrets
 from typing import Literal
 
 from fastapi import (
+    Depends,
     FastAPI,
     File,
     Header,
@@ -10,9 +13,16 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
+from backend.limits import (
+    LimitError,
+    finish_question,
+    start_question,
+    store,
+)
 from backend.document_service import (
     DocumentNotFoundError,
     activate_document,
@@ -26,6 +36,7 @@ from backend.rag_service import (
     answer_from_active_pdf,
 )
 from backend.retrieval_service import retrieve_chunks
+from backend.saved_answers import clear_saved_answers, saved_answer_stats
 from backend.schemas import (
     ChatRequest,
     NavigationAction,
@@ -37,13 +48,32 @@ from backend.voice_service import (
     MAX_AUDIO_BYTES,
     VoiceError,
     log_voice,
-    open_questions,
     speech_text,
     transcribe_question,
 )
 
 
 logger = logging.getLogger(__name__)
+
+
+def env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# M3 item 10 (decided 10 Dec 2026). Upload, activate and delete need this
+# key in the X-Admin-Key header; with no key set they are switched off.
+ADMIN_KEY = os.getenv("ADMIN_KEY", "").strip()
+# The /debug routes show the bot's insides (passages, reasons). Off unless
+# DEBUG_ROUTES=true in .env (local testing and the test script need them).
+DEBUG_ROUTES = env_flag("DEBUG_ROUTES")
+
+# M3 item 6 (decided 10 Dec 2026): requests are refused before they are
+# read if they are bigger than this. The largest real chat request is
+# about 75 KB (12,000 characters of earlier chat, all in Hindi script).
+# Voice has its own 2 MB limit; PDF uploads (admin only) up to 10 MB.
+MAX_REQUEST_BYTES = 128 * 1024
+MAX_UPLOAD_BYTES = 11 * 1024 * 1024
+OWN_SIZE_LIMIT_PATHS = ("/voice/transcribe",)
 
 
 class PublicChatResponse(BaseModel):
@@ -64,8 +94,113 @@ app = FastAPI(
         "PDF indexing, document controls, "
         "retrieval and document-grounded answers."
     ),
-    version="1.6.0",
+    version="1.8.0",
 )
+
+
+class RequestTooLarge(Exception):
+    pass
+
+
+TOO_LARGE_DETAIL = {
+    "code": "request_too_large",
+    "message": "Sorry, that message is too long to send.",
+    "speech": "Sorry, that message is too long to send.",
+}
+
+
+class RequestSizeLimit:
+    """Refuses oversized requests before they are read into memory: by
+    the declared size when given, otherwise while the body arrives."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+
+        if scope["type"] != "http" or path in OWN_SIZE_LIMIT_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        limit = (
+            MAX_UPLOAD_BYTES
+            if path == "/documents/upload"
+            else MAX_REQUEST_BYTES
+        )
+        declared = dict(scope.get("headers") or []).get(b"content-length", b"")
+
+        if declared.isdigit() and int(declared) > limit:
+            await self.refuse(scope, receive, send, int(declared))
+            return
+
+        received = 0
+        too_large = False
+        refused = False
+
+        async def counted_receive():
+            nonlocal received, too_large
+            message = await receive()
+
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+
+                if received > limit:
+                    too_large = True
+                    raise RequestTooLarge()
+
+            return message
+
+        async def guarded_send(message):
+            # FastAPI turns the stopped read into its own "400" reply;
+            # send the size refusal in its place.
+            nonlocal refused
+            if not too_large:
+                await send(message)
+            elif not refused:
+                refused = True
+                await self.refuse(scope, receive, send, received)
+
+        try:
+            await self.app(scope, counted_receive, guarded_send)
+        except RequestTooLarge:
+            if not refused:
+                await self.refuse(scope, receive, send, received)
+
+    @staticmethod
+    async def refuse(scope, receive, send, size):
+        logger.warning(
+            "Request refused: %s %s is %d bytes",
+            scope.get("method"),
+            scope.get("path"),
+            size,
+        )
+        response = JSONResponse({"detail": TOO_LARGE_DETAIL}, status_code=413)
+        await response(scope, receive, send)
+
+
+app.add_middleware(RequestSizeLimit)
+
+
+def require_admin(x_admin_key: str | None = Header(default=None)):
+    """M3 item 10: the admin key, or the route is refused."""
+    if not ADMIN_KEY:
+        raise HTTPException(
+            status_code=403,
+            detail="Document routes are switched off. Set ADMIN_KEY in .env.",
+        )
+
+    if not x_admin_key or not secrets.compare_digest(x_admin_key, ADMIN_KEY):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or wrong X-Admin-Key.",
+        )
+
+
+def require_debug_routes():
+    """The /debug routes exist only when DEBUG_ROUTES=true."""
+    if not DEBUG_ROUTES:
+        raise HTTPException(status_code=404, detail="Not Found")
 
 
 @app.get("/")
@@ -79,10 +214,12 @@ def root():
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
+    # "storage" shows where limits and saved answers are kept: "redis",
+    # or "memory" when Redis isn't set or can't be reached.
+    return {"status": "healthy", "storage": store.status()}
 
 
-@app.post("/documents/upload")
+@app.post("/documents/upload", dependencies=[Depends(require_admin)])
 async def upload_document(
     file: UploadFile = File(...),
 ):
@@ -162,7 +299,10 @@ def get_documents():
     )
 
 
-@app.post("/documents/{document_id}/activate")
+@app.post(
+    "/documents/{document_id}/activate",
+    dependencies=[Depends(require_admin)],
+)
 def activate_pdf(
     document_id: str = Path(
         pattern=r"^[a-f0-9]{64}$"
@@ -174,7 +314,10 @@ def activate_pdf(
     )
 
 
-@app.delete("/documents/{document_id}")
+@app.delete(
+    "/documents/{document_id}",
+    dependencies=[Depends(require_admin)],
+)
 def delete_pdf(
     document_id: str = Path(
         pattern=r"^[a-f0-9]{64}$"
@@ -186,7 +329,7 @@ def delete_pdf(
     )
 
 
-@app.post("/debug/retrieve")
+@app.post("/debug/retrieve", dependencies=[Depends(require_debug_routes)])
 def debug_retrieve(request: ChatRequest):
     """Raw retrieval without question normalization."""
 
@@ -217,6 +360,7 @@ def debug_retrieve(request: ChatRequest):
 
 def run_rag_answer(
     request: ChatRequest,
+    use_saved_answers: bool = False,
 ) -> dict:
     try:
         result = answer_from_active_pdf(
@@ -228,6 +372,7 @@ def run_rag_answer(
             history_document_id=(
                 request.history_document_id
             ),
+            use_saved_answers=use_saved_answers,
         )
         result["speech"] = speech_text(result["answer"])
         return result
@@ -263,10 +408,6 @@ def run_rag_answer(
             ),
         ) from None
 
-    finally:
-        # The question was answered (or failed), so this user may record
-        # the next voice question (safeguard 4).
-        open_questions.release(request.user_id)
 
 
 @app.post(
@@ -274,7 +415,23 @@ def run_rag_answer(
     response_model=PublicChatResponse,
 )
 def chat(request: ChatRequest):
-    result = run_rag_answer(request)
+    # M3 items 2 and 3 and the daily cap: one question at a time per user,
+    # 2 seconds after an answer, 6 a minute, 100 a day (backend/limits.py).
+    try:
+        user_id = start_question(request.user_id)
+    except LimitError as error:
+        logger.info("Question refused: %s %s", error.code, error.log_detail)
+        raise HTTPException(
+            status_code=error.status,
+            detail=error.public(),
+        ) from None
+
+    try:
+        # M3 item 11: /chat may reuse an answer saved in the last 24 hours.
+        result = run_rag_answer(request, use_saved_answers=True)
+    finally:
+        # Answered or failed: the user may ask (or record) again.
+        finish_question(user_id)
 
     # Citations and diagnostic reasons stay out of public responses.
     return {
@@ -288,11 +445,25 @@ def chat(request: ChatRequest):
     }
 
 
-@app.post("/debug/answer")
+@app.post("/debug/answer", dependencies=[Depends(require_debug_routes)])
 def debug_answer(request: ChatRequest):
     # Internal development endpoint: includes validated citations
-    # and the fallback reason.
+    # and the fallback reason. Never uses saved answers, so tests always
+    # check the AI.
     return run_rag_answer(request)
+
+
+# M3 item 11: how often saved answers were reused today, and a way to
+# clear them all (for example after spotting a wrong answer).
+@app.get("/saved-answers", dependencies=[Depends(require_admin)])
+def saved_answers_today():
+    return saved_answer_stats()
+
+
+@app.delete("/saved-answers", dependencies=[Depends(require_admin)])
+def clear_all_saved_answers():
+    clear_saved_answers()
+    return {"status": "cleared"}
 
 
 async def read_audio(request: Request) -> bytes:
@@ -323,6 +494,7 @@ async def read_audio(request: Request) -> bytes:
         413: {"model": VoiceErrorDetail},
         415: {"model": VoiceErrorDetail},
         422: {"model": VoiceErrorDetail},
+        429: {"model": VoiceErrorDetail},
         503: {"model": VoiceErrorDetail},
     },
 )

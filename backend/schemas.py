@@ -1,9 +1,13 @@
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # The anonymous ID each screen keeps for its user until login exists
 # (M2 safeguards; M3 and M5 use the same ID).
 USER_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
+
+# The earlier chat sent with a question: at most 20 messages and 12,000
+# characters in total, the same window the chat screen sends (M3 item 6).
+MAX_HISTORY_CHARS = 12000
 
 
 class HistoryMessage(BaseModel):
@@ -24,12 +28,25 @@ class ChatRequest(BaseModel):
         pattern=r"^[a-f0-9]{64}$",
     )
 
-    # Optional for typed questions. After a voice question, sending it
-    # lets the user record the next question once this one is answered.
+    # Required by /chat since M3 (the per-user limits); a request without
+    # it gets the "missing_user_id" refusal. Also frees the user's voice
+    # lock once this question is answered.
     user_id: Optional[str] = Field(
         default=None,
         pattern=USER_ID_PATTERN,
     )
+
+    @model_validator(mode="after")
+    def history_fits(self):
+        total = sum(len(item.content) for item in self.history)
+
+        if total > MAX_HISTORY_CHARS:
+            raise ValueError(
+                f"history is {total} characters; the limit is "
+                f"{MAX_HISTORY_CHARS}"
+            )
+
+        return self
 
 
 class NavigationAction(BaseModel):

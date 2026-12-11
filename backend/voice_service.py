@@ -26,18 +26,15 @@ The speech-to-text provider is set in .env (STT_PROVIDER, STT_MODEL,
 STT_API_KEY, STT_BASE_URL); see llm_service.py. Nothing else in the bot
 talks to the speech provider.
 
-The per-user and daily counters live in memory, so they reset when the
-backend restarts and only work with one backend process. Shared
-counters for many processes belong to M4.
+The per-user locks and limits are in backend/limits.py. They and the
+daily voice allowance are kept in the shared store (Redis) since M3, so
+every copy of the bot shares them and a restart doesn't reset them.
 """
 
-import hashlib
 import io
 import logging
 import os
 import re
-import threading
-import time
 import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -54,7 +51,15 @@ from backend.llm_service import (
     provider_label,
     provider_settings,
 )
-from backend.schemas import USER_ID_PATTERN
+from backend.limits import (
+    LIMIT_ERRORS,
+    LimitError,
+    recording_failed,
+    recording_heard,
+    short_id,
+    start_recording,
+    store,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -91,10 +96,6 @@ MAX_TRANSCRIPT_CHARS = 500
 WHISPER_TIMEOUT_SECONDS = 30
 WHISPER_RETRIES = 2
 
-# How long an unanswered voice question blocks the next recording, in
-# case the user leaves without asking it (safeguard 4).
-OPEN_QUESTION_SECONDS = 120
-
 # Groq's free daily voice limits (checked 8 Dec 2026) and the share of
 # them after which voice pauses for the day (safeguard 8). Groq bills
 # at least 10 seconds for every request, so short questions count as 10.
@@ -129,7 +130,6 @@ INVENTED_PHRASE_NO_SPEECH_PROB = env_number(
     "VOICE_INVENTED_PHRASE_NO_SPEECH_PROB", 0.3
 )
 
-USER_ID = re.compile(USER_ID_PATTERN)
 
 # Whisper is always told the speech is English (decided 10 Dec 2026).
 # Left to guess, it wrote Hinglish in Urdu script. Told "English", it
@@ -181,8 +181,6 @@ MSG_DAILY_LIMIT = (
     "Voice questions are taking a break for today. Please type your "
     "question instead."
 )
-MSG_WAIT = "Please wait for the answer to your last question."
-# Message 8 ("You're asking very quickly...") comes with the M3 limits.
 
 # code: (HTTP status, message shown and read to the user)
 VOICE_ERRORS = {
@@ -193,7 +191,11 @@ VOICE_ERRORS = {
     "unsupported_format": (415, MSG_UNUSABLE),
     "bad_audio": (422, MSG_UNUSABLE),
     "missing_user_id": (400, MSG_UNUSABLE),
-    "wait_for_answer": (409, MSG_WAIT),
+    # Per-user limits (M3): message 7 "Please wait for the answer...",
+    # message 8 "You're asking very quickly..." and the daily limit.
+    "wait_for_answer": LIMIT_ERRORS["wait_for_answer"],
+    "too_fast": LIMIT_ERRORS["too_fast"],
+    "daily_limit": LIMIT_ERRORS["daily_limit"],
     "voice_daily_limit": (503, MSG_DAILY_LIMIT),
     "voice_busy": (503, MSG_BUSY),
 }
@@ -216,99 +218,35 @@ class VoiceError(Exception):
         }
 
 
-# --- Safeguard 4: one unanswered voice question per user --------------------
+# --- Safeguard 8: the whole bot's daily voice allowance ------------------
+# Kept in the shared store (Redis) since M3, so every copy of the bot counts
+# the same allowance and a restart doesn't reset it. Days follow UTC, like
+# Groq's limits. Safeguard 4 (one unanswered voice question per user) and
+# the per-user limits are in backend/limits.py.
 
-class OpenQuestions:
-    """A user may record again only after the last voice question was
-    asked and answered (or failed, or 2 minutes passed)."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._since: dict[str, float] = {}
-
-    def start(self, user_id: str) -> None:
-        now = time.monotonic()
-
-        with self._lock:
-            for user, since in list(self._since.items()):
-                if now - since > OPEN_QUESTION_SECONDS:
-                    del self._since[user]
-
-            if user_id in self._since:
-                raise VoiceError("wait_for_answer")
-
-            self._since[user_id] = now
-
-    def keep_open(self, user_id: str) -> None:
-        # The 2 minutes count from when the heard words were sent back.
-        with self._lock:
-            self._since[user_id] = time.monotonic()
-
-    def release(self, user_id: str | None) -> None:
-        if user_id:
-            with self._lock:
-                self._since.pop(user_id, None)
+def voice_day_key() -> str:
+    return "voice_day:" + datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-open_questions = OpenQuestions()
+def check_daily_voice_allowance() -> None:
+    used_seconds = float(store.get(voice_day_key() + ":seconds") or 0)
+    used_requests = float(store.get(voice_day_key() + ":requests") or 0)
+
+    if (
+        used_seconds >= DAILY_AUDIO_SECONDS * DAILY_GUARD_SHARE
+        or used_requests >= DAILY_REQUESTS * DAILY_GUARD_SHARE
+    ):
+        raise VoiceError(
+            "voice_daily_limit",
+            f"used {used_seconds:.0f} s in {used_requests:.0f} requests",
+        )
 
 
-# --- Safeguards 8 and 9: daily voice guard and per-user counts -------------
-
-class DailyVoiceUse:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._day = None
-        self.seconds = 0.0
-        self.requests = 0
-        self.per_user: dict[str, int] = {}
-
-    def _roll_over(self) -> None:
-        today = datetime.now(timezone.utc).date()
-
-        if today != self._day:
-            self._day = today
-            self.seconds = 0.0
-            self.requests = 0
-            self.per_user = {}
-
-    def count_user(self, user_id: str) -> int:
-        with self._lock:
-            self._roll_over()
-            self.per_user[user_id] = self.per_user.get(user_id, 0) + 1
-            return self.per_user[user_id]
-
-    def check(self) -> None:
-        with self._lock:
-            self._roll_over()
-
-            if (
-                self.seconds >= DAILY_AUDIO_SECONDS * DAILY_GUARD_SHARE
-                or self.requests >= DAILY_REQUESTS * DAILY_GUARD_SHARE
-            ):
-                raise VoiceError(
-                    "voice_daily_limit",
-                    f"used {self.seconds:.0f} s in {self.requests} requests",
-                )
-
-    def reserve(self, seconds: float) -> None:
-        # Counted before the call, so two calls at once can't both slip
-        # under the limit. A failed call still counts: Groq may bill it.
-        with self._lock:
-            self._roll_over()
-            self.seconds += max(seconds, MIN_BILLED_SECONDS)
-            self.requests += 1
-
-
-daily_use = DailyVoiceUse()
-
-
-def short_id(user_id: str | None) -> str:
-    # A short fingerprint, so the log can tell users apart without
-    # holding their ID.
-    if not user_id:
-        return "none"
-    return hashlib.sha256(user_id.encode()).hexdigest()[:8]
+def reserve_voice_allowance(seconds: float) -> None:
+    # Counted before the call, so two calls at once can't both slip under
+    # the limit. A failed call still counts: Groq may bill it.
+    store.add(voice_day_key() + ":seconds", max(seconds, MIN_BILLED_SECONDS), 2 * 86400)
+    store.add(voice_day_key() + ":requests", 1, 2 * 86400)
 
 
 def log_voice(
@@ -648,11 +586,13 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
     voice_seconds = None
     result = None
 
-    if not user_id or not USER_ID.match(user_id):
-        log_voice(user_id, "missing_user_id", len(data))
-        raise VoiceError("missing_user_id")
-
-    count = daily_use.count_user(user_id)
+    # Safeguard 4 and the per-user limits (one unanswered voice question,
+    # 2-second gap, 6 per minute, daily cap): backend/limits.py.
+    try:
+        user_id, count = start_recording(user_id)
+    except LimitError as error:
+        log_voice(user_id, error.code, len(data), detail=error.log_detail)
+        raise VoiceError(error.code, error.log_detail) from None
 
     if count == USER_FLAG_PER_DAY + 1:
         logger.warning(
@@ -662,13 +602,7 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
         )
 
     try:
-        open_questions.start(user_id)
-    except VoiceError as error:
-        log_voice(user_id, error.code, len(data))
-        raise
-
-    try:
-        daily_use.check()
+        check_daily_voice_allowance()
 
         audio_format = detect_format(data)
 
@@ -694,12 +628,12 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
                 "no_speech", f"no voice, longest {info.voice_seconds:.2f} s"
             )
 
-        daily_use.reserve(info.seconds)
+        reserve_voice_allowance(info.seconds)
         result = call_speech_to_text(info.wav_16k)
         text = heard_words(result)
 
     except VoiceError as error:
-        open_questions.release(user_id)
+        recording_failed(user_id)
         log_voice(
             user_id,
             error.code,
@@ -716,11 +650,11 @@ def transcribe_question(data: bytes, user_id: str | None) -> dict:
         raise
 
     except Exception:
-        open_questions.release(user_id)
+        recording_failed(user_id)
         logger.exception("Voice transcription failed")
         raise VoiceError("voice_busy", "unexpected error") from None
 
-    open_questions.keep_open(user_id)
+    recording_heard(user_id)
     log_voice(
         user_id,
         "ok",

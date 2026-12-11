@@ -11,3 +11,4 @@ pypdf==6.19.0
 python-multipart==0.0.32
 av==19.0.2
 webrtcvad-wheels==2.0.14.post1
+redis==8.2.0

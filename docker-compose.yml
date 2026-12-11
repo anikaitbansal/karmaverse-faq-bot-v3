@@ -12,8 +12,13 @@ services:
       - .env
     environment:
       QDRANT_URL: http://qdrant:6333
+      # Per-user limits and saved answers (M3). Defaults to the bot's own
+      # Redis below; set REDIS_URL in .env to use another one (for
+      # example the team's Redis at launch).
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     depends_on:
       - qdrant
+      - redis
 
   frontend:
     build: .
@@ -36,6 +41,17 @@ services:
       - "127.0.0.1:6333:6333"
     volumes:
       - qdrant_storage:/qdrant/storage
+    restart: unless-stopped
+
+  # The bot's own Redis (M3), free and local. Not reachable from outside
+  # Docker. Nothing is saved to disk: every key expires by itself, and a
+  # 64 MB cap keeps it small (the least recently used keys go first).
+  redis:
+    image: redis:7.4-alpine
+    container_name: karmaverse-faqbot-redis
+    command: >
+      redis-server --save "" --appendonly no
+      --maxmemory 64mb --maxmemory-policy volatile-lru
     restart: unless-stopped
 
 volumes:

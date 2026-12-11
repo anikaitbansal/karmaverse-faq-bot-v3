@@ -12,7 +12,8 @@ The bot uses Groq's free tier. With your own key and `openai/gpt-oss-120b` you g
 
 - Use **your own** Groq key; don't share one key between testers.
 - When the quota runs out, the bot replies "The KarmaVerse assistant is busy right now…". That is expected, not a bug. It resets the next day.
-- The automatic test script (section 3) runs in groups of 7-9 questions. Run at most two groups a day, and do your manual testing before or after.
+- The automatic test script (section 3) runs in groups of 7-10 questions. Run at most two groups a day, and do your manual testing before or after.
+- Repeated questions can be answered from a saved answer, using no quota (section 2.10).
 
 ---
 
@@ -123,7 +124,49 @@ Known and accepted:
 - **Hinglish may show up translated:** a spoken Hinglish question may appear on screen translated into English rather than as you said it. The answer is the same.
 - **Earlier attempts stay on screen:** refused voice attempts show as "🎤 Voice question" with the reason, and stay on screen.
 
-### 2.9 Error handling
+### 2.9 Limits and the admin key (M3)
+
+These use "hi" (no quota). Paste them in PowerShell in the project folder:
+
+```powershell
+function Hit($msg, $user = "tester-check-01") {
+  $json = @{message = $msg; user_id = $user} | ConvertTo-Json
+  try { $r = Invoke-WebRequest -UseBasicParsing -Method Post -Uri http://localhost:8000/chat -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($json)); "$($r.StatusCode) ok" }
+  catch { "$($_.Exception.Response.StatusCode.value__) $($_.ErrorDetails.Message)" }
+}
+Hit "hi"; Hit "hi"
+1..7 | % { Start-Sleep -Milliseconds 2200; Hit "hi" "tester-check-02" }
+Hit "hi" $null
+```
+
+| You should see | Meaning |
+|---|---|
+| `200 ok`, then `429 … too_fast` | A second question straight after an answer is refused |
+| six `200 ok`, then `429 … too_fast` | At most 6 a minute |
+| `400 … missing_user_id` | A request without a user ID is refused |
+
+On the chat screen, asking a second question while the first is still being answered isn't possible (the box is locked), so the 409 "Please wait…" message only shows up for direct API calls.
+
+The admin key: in http://localhost:8000/docs, **POST /documents/{document_id}/activate** without the key must reply `401`, and with your `ADMIN_KEY` it must work. `GET /health` should show `storage: redis`.
+
+### 2.10 Saved answers (M3)
+
+1. Click **New chat** (or refresh), ask "How do I redeem my karma coins?". It answers normally.
+2. Refresh, and type exactly the same question (capitals and punctuation may differ). The answer should appear almost instantly.
+3. Check the counts with your admin key:
+   ```powershell
+   $key = Read-Host "Type your admin key"
+   ```
+   ```powershell
+   Invoke-RestMethod http://localhost:8000/saved-answers -Headers @{"X-Admin-Key" = $key}
+   ```
+   `reused_level_1` should have gone up.
+
+Paste the `Read-Host` line on its own: pasted together with the next line, the prompt can swallow that line as the key.
+
+Expected: a follow-up asked in the same chat may still take the normal time, because its rewritten question can be worded differently. Item-rate follow-ups are never reused.
+
+### 2.11 Error handling
 
 - **Backend stopped:** run `docker compose stop backend`, ask a question, and you should get "I can't reach the KarmaVerse assistant right now…" with the support contact. Then run `docker compose start backend`.
 - **Quota used up:** you should get the "busy" message with the support contact (see section 1).
@@ -140,7 +183,7 @@ The script asks the bot prepared questions in **6 groups** and checks the result
 | `money` | 9 | Item value, coin value, cash-out, balance; no calculated totals |
 | `items` | 7 | Items not listed by name (oven, dupatta), number words ("dedh kilo"), Hindi script |
 | `offtopic` | 8 | Weather, poems, "ignore your rules", TV dialogue picked up by the mic; small talk |
-| `earning` | 8 | Ways to earn coins, typos, pickups and cancelling |
+| `earning` | 10 | Ways to earn coins, typos, pickups and cancelling; "redeem" (Wallet) versus "buy something" (Store) |
 | `quiz` | 7 | The daily quiz, referrals, "what can I do on the app" |
 | `followups` | 9 | Follow-up questions, tester tickets, the support phone |
 
@@ -151,7 +194,9 @@ docker compose exec backend python tests/check_vague_questions.py --list
 docker compose exec backend python tests/check_vague_questions.py --group money
 ```
 
-Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so every question at once would use more than a day's quota. A group uses at most about 63,000 tokens and takes about 10 minutes, because the script waits 60 seconds between questions (Groq's per-minute limit). **Run at most two groups a day**, and do manual testing with what's left. Small talk uses no quota and isn't waited for.
+The script uses the testing routes, which need `DEBUG_ROUTES=true` in `.env` (then `docker compose up -d --force-recreate backend`). Without it the script stops with a message saying so. The script always asks the AI: it never gets a saved answer.
+
+Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so every question at once would use more than a day's quota. A group uses at most about 70,000 tokens and takes about 10 minutes, because the script waits 60 seconds between questions (Groq's per-minute limit). **Run at most two groups a day**, and do manual testing with what's left. Small talk uses no quota and isn't waited for.
 
 - **PASS**: the bot answered (or correctly refused) with the expected buttons and wording.
 - **FAIL**: the reason is printed under the question (wrong status, missing button, missing words, or words that shouldn't be there).
@@ -166,16 +211,15 @@ These are known and planned. Please don't report them as bugs, but do tell us if
 |---|---|
 | It only knows the FAQ PDF | General questions (climate change, recycling tips, etc.) get the "couldn't find an answer" reply. Answering environment topics from general knowledge is planned. |
 | Chat history isn't saved | Refreshing the page or closing the tab loses the conversation. Saved history is planned. |
-| No question limits | One person can ask as many questions as the quota allows. Per-user limits are planned. |
+| Per-user limits | One question at a time, 2 seconds after an answer, 6 a minute, 100 a day. Testers who need more can raise `USER_QUESTIONS_PER_DAY` in their own `.env`. |
+| Saved answers | A question already answered well in the last 24 hours can come back instantly. Only exact repeats are reused; a differently worded question is answered fresh. |
 | Replies are in English | Hindi and Hinglish questions (typed or spoken) are understood, but answers come in English. Spoken Hinglish may be shown translated into English. |
 | The read-aloud voice differs by device | Read-aloud uses your device's own voice, so it sounds different on each computer or phone. There's no voice choice inside the bot yet (planned). |
-| Voice counters reset on restart | The "one voice question at a time" lock and the daily voice guard are kept in memory, so restarting the backend resets them. |
-| Voice limits per user | Only one unanswered voice question at a time is enforced; speed and daily limits per user come with the planned question limits. |
 | No sign-up / login help mode | A guest version for the login page is planned. |
 | The list of button destinations is fixed | Six destinations: Wallet, Schedule Pickup, My Pickups, Store, Daily Quiz, Refer a Friend. |
 | Buttons open the live website | They go to https://karmaverse.earth, not to a test site. |
 | Answers take a few seconds | Two AI calls plus checks for each question. |
-| Admin routes are open | Anyone who can reach your computer's port 8000 could upload or delete PDFs. That's fine for local testing (the ports only accept connections from your own computer), but it will be locked before any real launch. |
+| No login yet | Limits use an anonymous browser ID, so a new browser or cleared cookies count as a new user. At integration this becomes the logged-in account. |
 
 ---
 
@@ -192,15 +236,15 @@ For each problem, send:
 
    ```powershell
    # Windows (PowerShell)
-   docker compose logs backend --since 15m | findstr /C:"RAG " /C:"Groq error" /C:"Navigation" /C:"Voice" /C:"speech-to-text"
+   docker compose logs backend --since 15m | findstr /C:"RAG " /C:"Groq error" /C:"Navigation" /C:"Voice" /C:"speech-to-text" /C:"Saved answer" /C:"once more"
    ```
    ```bash
    # Mac / Linux
-   docker compose logs backend --since 15m | grep -E "RAG |Groq error|Navigation|Voice|speech-to-text"
+   docker compose logs backend --since 15m | grep -E "RAG |Groq error|Navigation|Voice|speech-to-text|Saved answer|once more"
    ```
 
    The `resolved_question` part shows how the bot understood the question, and `reason` (in "RAG fallback" lines) shows why it couldn't answer. For voice problems, the `Voice:` line shows the result code and the measured numbers (`loud=`, `voice=`, `logprob=`); it never contains the recording or the words heard.
 
-**Never send your `.env` file or your Groq key**, and check that screenshots don't show them.
+**Never send your `.env` file, your Groq key or your admin key**, and check that screenshots don't show them. If one does get shared, replace it (a new Groq key on console.groq.com, any new text for the admin key) and run `docker compose up -d --force-recreate backend`.
 
 Send reports to the person who shared this build with you.

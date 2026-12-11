@@ -1465,6 +1465,17 @@ def service_message(error):
 
     response = getattr(error, "response", None)
 
+    # Refusals with a code (M3 per-user limits: "Please wait for the
+    # answer...", "You're asking very quickly...", the daily limit) carry
+    # their own message, the same on every screen.
+    try:
+        detail = response.json().get("detail") if response is not None else None
+    except (ValueError, AttributeError):
+        detail = None
+
+    if isinstance(detail, dict) and isinstance(detail.get("message"), str):
+        return detail["message"]
+
     status = (
         response.status_code
         if response is not None
