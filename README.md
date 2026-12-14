@@ -192,7 +192,7 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | Path | What it is |
 |---|---|
 | `backend/` | The bot's API (FastAPI): reads the PDF, searches it, asks the AI model and checks the answer |
-| `backend/main.py` | API routes: `/chat`, `/voice/transcribe`, `/documents/...` (admin key), `/saved-answers` (admin key), `/health`, and the `/debug` routes used by the test script (only when `DEBUG_ROUTES=true`) |
+| `backend/main.py` | API routes: `/chat`, `/voice/transcribe`, `/documents/active` (which PDF is active), `/documents/...` (admin key), `/saved-answers` (admin key), `/health`, and the `/debug` routes used by the test script (only when `DEBUG_ROUTES=true`) |
 | `backend/limits.py` | Per-user limits (one question at a time, speed, daily cap) and the storage they use (Redis, or memory if Redis can't be reached) |
 | `backend/saved_answers.py` | Reusing answers to questions already answered well in the last 24 hours |
 | `backend/rag_service.py` | The answering pipeline and the instructions given to the AI model |

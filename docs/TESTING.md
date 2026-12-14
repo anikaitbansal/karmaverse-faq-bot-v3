@@ -8,7 +8,7 @@ Set the bot up first by following [`README.md`](../README.md) (sections 2 and 3)
 
 ## 1. Before you start: the free quota
 
-The bot uses Groq's free tier. With your own key and `openai/gpt-oss-120b` you get roughly **25-30 questions per day**, and about one question per minute. Each question uses two AI calls (about 7,000 tokens). Voice questions also use Groq's speech-to-text, which has its own, much larger free limit (about 2,000 recordings per day).
+The bot uses Groq's free tier. Check your account's exact limits at https://console.groq.com/settings/limits. With `openai/gpt-oss-120b` the free tier allows 200,000 tokens a day (refilled gradually, not at midnight) and 8,000 a minute. Each question uses two AI calls and about 6,000 tokens (off-topic ones about 2,400, small talk none), so that's roughly **30-35 questions per day** and about one per minute. Voice questions also use Groq's speech-to-text, which has its own free limit: 100 recordings and 7,200 seconds of audio a day. Groq's limits are per account: several keys from the same account share them.
 
 - Use **your own** Groq key; don't share one key between testers.
 - When the quota runs out, the bot replies "The KarmaVerse assistant is busy right now…". That is expected, not a bug. It resets the next day.
@@ -201,6 +201,8 @@ The script uses the testing routes, which need `DEBUG_ROUTES=true` in `.env` (th
 Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so every question at once would use more than a day's quota. A group uses at most about 70,000 tokens and takes about 10 minutes, because the script waits 60 seconds between questions (Groq's per-minute limit). **Run at most two groups a day**, and do manual testing with what's left. Small talk uses no quota and isn't waited for.
 
 - **PASS**: the bot answered (or correctly refused) with the expected buttons and wording.
+- Under each answer, `time:` shows how long it took (rewrite / search / answer) and `tokens:` how many tokens it used (in, of which cached and free, and out). The end shows the average per question.
+- Every run is saved to `tests/results/<group>_<date-time>.json` (full answers, times, tokens), so later runs can be compared side by side. That folder is not committed to git.
 - **FAIL**: the reason is printed under the question (wrong status, missing button, missing words, or words that shouldn't be there).
 - The AI words its answers slightly differently each time. If a question fails once but passes when you run it again, report it as "flaky", not as broken.
 - If a question shows `HTTP 503` even after the script's retries, the day's quota has run out; stop and try the next day.

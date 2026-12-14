@@ -11,6 +11,7 @@ from backend.document_service import get_active_document_id
 # The AI provider code lives in llm_service.py (switchable in .env). The two
 # error classes are imported here too, so main.py keeps importing them from
 # this file as before.
+from backend import metrics
 from backend.llm_service import (
     GenerationUnavailableError,
     InvalidGeneratedAnswerError,
@@ -1240,6 +1241,38 @@ def answer_from_active_pdf(
     history_document_id: str | None = None,
     use_saved_answers: bool = False,
 ) -> dict:
+    """Answer one question and log where its time and tokens went (M4
+    step 2, backend/metrics.py)."""
+    question_metrics, token = metrics.start()
+
+    try:
+        result = _answer_from_active_pdf(
+            question,
+            history,
+            history_document_id,
+            use_saved_answers,
+        )
+    except Exception as error:
+        metrics.summary(question_metrics, f"error:{type(error).__name__}")
+        raise
+    finally:
+        metrics.stop(token)
+
+    # Added after any saving, so the numbers are never stored with a
+    # saved answer. /chat drops them; /debug/answer shows them.
+    result["metrics"] = metrics.summary(
+        question_metrics,
+        result.get("reason") or result.get("status", "answered"),
+    )
+    return result
+
+
+def _answer_from_active_pdf(
+    question: str,
+    history: list[dict] | None,
+    history_document_id: str | None,
+    use_saved_answers: bool,
+) -> dict:
     question = question.strip()
 
     if not question or len(question) > 500:
@@ -1344,15 +1377,16 @@ def answer_from_active_pdf(
 
     sub_questions = split_questions(standalone_question)
 
-    retrieval = retrieve_for_questions(
-        (sub_questions if len(sub_questions) > 1 else [])
-        + [standalone_question, question],
-        limit=(
-            MAX_SOURCE_PASSAGES + 1
-            if len(sub_questions) > 1
-            else MAX_SOURCE_PASSAGES
-        ),
-    )
+    with metrics.stage("search"):
+        retrieval = retrieve_for_questions(
+            (sub_questions if len(sub_questions) > 1 else [])
+            + [standalone_question, question],
+            limit=(
+                MAX_SOURCE_PASSAGES + 1
+                if len(sub_questions) > 1
+                else MAX_SOURCE_PASSAGES
+            ),
+        )
 
     active_id = retrieval["active_document_id"]
     minimum_score = minimum_relevance_score()

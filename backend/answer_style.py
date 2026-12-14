@@ -21,9 +21,13 @@ TOPIC_EMOJIS = [
     ("streak", re.compile(r"\bstreak", re.I), "🔥"),
     ("quiz", re.compile(r"\bquiz", re.I), "🎯"),
     ("referral", re.compile(r"\brefer|\breferral|\binvit", re.I), "🎁"),
+    # "phone" alone is usually an item to recycle (📱 below), so support
+    # only takes phone *numbers* (14 Dec 2026).
     ("support", re.compile(
         r"\bcontact\b|customer care|helpline|support team|help & support|"
-        r"\bphone\b|\bemail\b|\bcall\b|complain", re.I), "📞"),
+        r"phone number|\bphone no\b|\bemail\b|\bcall\b|complain", re.I), "📞"),
+    ("device", re.compile(
+        r"\b(?:smart ?)?phones?\b|\bmobiles?\b|\bsmartphones?\b", re.I), "📱"),
     ("app", re.compile(
         r"\bmobile app\b|\bandroid\b|\bios\b|\biphone\b|"
         r"play store|app store|\bdownload\b", re.I), "📱"),
@@ -104,6 +108,11 @@ def style_answer(answer: str, question: str) -> str:
     emoji = topic_emoji(question, answer)
 
     if emoji and not answer.startswith(emoji):
-        answer = f"{emoji} {answer}"
+        # An answer that starts with a list gets the emoji on its own line,
+        # so the first item still shows as a bullet (14 Dec 2026).
+        if LIST_ITEM.match(answer.split("\n", 1)[0]):
+            answer = f"{emoji}\n\n{answer}"
+        else:
+            answer = f"{emoji} {answer}"
 
     return answer

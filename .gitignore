@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 data/document_settings.sqlite3*
 _archive/
+tests/results/

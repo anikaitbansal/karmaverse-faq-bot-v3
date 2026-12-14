@@ -29,6 +29,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 import urllib.error
 import urllib.request
 
@@ -293,7 +294,7 @@ def main():
     cases = [case for case in CASES if case["group"] == args.group]
 
     try:
-        document_id = call("GET", "/documents")["active_document_id"]
+        document_id = call("GET", "/documents/active")["active_document_id"]
     except Exception as error:
         sys.exit(f"Cannot reach the backend at {API}: {error}")
 
@@ -306,6 +307,11 @@ def main():
           f"{max(paid - 1, 0) * args.pause // 60 + 1} min.")
 
     passed = 0
+    # M4 step 2: every answer with its time and tokens is saved to
+    # tests/results/ (not in git), so later runs can be compared with it.
+    saved_results = []
+    total_seconds = 0.0
+    total_tokens = [0, 0, 0]
 
     for number, case in enumerate(cases, start=1):
         result = ask(case, document_id)
@@ -353,11 +359,57 @@ def main():
             print(f"      should not contain: {unwanted_words}")
         print(f"      answer:  {(result.get('answer') or '')[:200]}")
 
+        numbers = result.get("metrics") or {}
+        if numbers:
+            stages = " / ".join(
+                f"{name} {numbers[name + '_seconds']}s"
+                for name in ("rewrite", "search", "answer")
+                if name + "_seconds" in numbers
+            )
+            print(f"      time:    {numbers.get('total_seconds')}s"
+                  + (f" ({stages})" if stages else "")
+                  + f"  |  tokens: in {numbers.get('tokens_in', 0):,}"
+                  f" (cached {numbers.get('tokens_cached', 0):,})"
+                  f", out {numbers.get('tokens_out', 0):,}"
+                  f"  |  AI calls {numbers.get('ai_calls', 0)}")
+            if not case.get("free"):
+                total_seconds += numbers.get("total_seconds") or 0
+                total_tokens[0] += numbers.get("tokens_in", 0)
+                total_tokens[1] += numbers.get("tokens_cached", 0)
+                total_tokens[2] += numbers.get("tokens_out", 0)
+
+        saved_results.append({
+            "q": case["q"],
+            "ok": bool(ok),
+            "status": status,
+            "reason": result.get("reason"),
+            "buttons": sorted(buttons),
+            "answer": result.get("answer"),
+            "metrics": numbers,
+        })
+
         next_case = cases[number] if number < len(cases) else None
         if next_case and not (case.get("free") and next_case.get("free")):
             time.sleep(0 if case.get("free") else args.pause)
 
     print(f"\n{passed}/{len(cases)} passed (group {args.group})")
+
+    if paid:
+        print(f"Per question (not counting small talk): about "
+              f"{total_seconds / paid:.1f}s and "
+              f"{(total_tokens[0] + total_tokens[2]) // paid:,} tokens "
+              f"({total_tokens[1] // paid:,} of them cached, free)")
+
+    results_dir = Path(__file__).resolve().parent / "results"
+    results_dir.mkdir(exist_ok=True)
+    results_file = results_dir / (
+        f"{args.group}_{time.strftime('%Y%m%d-%H%M')}.json"
+    )
+    results_file.write_text(
+        json.dumps(saved_results, ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
+    print(f"Saved to tests/results/{results_file.name}")
     print("For any failure, see why with:")
     print("  docker compose logs backend --since 15m | findstr /C:\"RAG \" "
           "/C:\"Navigation\" /C:\"calculated\" /C:\"without its unit\"")

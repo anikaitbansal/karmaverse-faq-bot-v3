@@ -27,6 +27,7 @@ from backend.document_service import (
     DocumentNotFoundError,
     activate_document,
     delete_document,
+    get_active_document_id,
     list_documents,
 )
 from backend.pdf_service import extract_uploaded_pdf
@@ -292,7 +293,20 @@ def run_document_action(action, *args):
         ) from None
 
 
-@app.get("/documents")
+# M4 step 1: the light "which PDF is active?" check, asked before every
+# question. It only reads the one saved line (no lock, no counting of PDF
+# pieces), so many users can ask at once without queueing. The website and
+# apps use this route too.
+@app.get("/documents/active")
+def get_active_document():
+    return run_document_action(
+        lambda: {"active_document_id": get_active_document_id()}
+    )
+
+
+# The full list of PDFs (names, pieces, pages) is for admins only since
+# M4 step 1; the chat screen no longer needs it.
+@app.get("/documents", dependencies=[Depends(require_admin)])
 def get_documents():
     return run_document_action(
         list_documents

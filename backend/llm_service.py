@@ -24,10 +24,13 @@ If a key or model is not set, the old GROQ_API_KEY / GROQ_MODEL are used.
 import json
 import logging
 import os
+import time
 
 import groq
 import openai
 from pydantic import BaseModel, ValidationError
+
+from backend.metrics import record_ai_call
 
 
 logger = logging.getLogger(__name__)
@@ -166,6 +169,7 @@ def call_structured(
         )
 
     completion = None
+    started = time.perf_counter()
 
     # A reply that breaks the JSON schema (HTTP 400 json_validate_failed)
     # is retried once here.
@@ -210,6 +214,13 @@ def call_structured(
                 "The chat service could not be reached or the request "
                 "timed out."
             ) from None
+
+    # M4 step 2: time and tokens of this call (backend/metrics.py).
+    record_ai_call(
+        schema_name,
+        time.perf_counter() - started,
+        getattr(completion, "usage", None),
+    )
 
     if not completion.choices:
         raise InvalidGeneratedAnswerError(

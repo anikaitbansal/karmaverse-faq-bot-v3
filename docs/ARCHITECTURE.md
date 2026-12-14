@@ -43,7 +43,7 @@ Saved state:
 ### In the frontend (`frontend/app.py`)
 
 1. The user types a question (max 500 characters), or records one with the mic (section 3). The input box, mic included, locks until the answer arrives.
-2. The frontend asks the backend which PDF is active (`GET /documents`). If it changed since the last answer, the conversation is reset so old answers don't mix with the new PDF. (Before the first answer there is nothing to compare, so nothing is reset.)
+2. The frontend asks the backend which PDF is active (`GET /documents/active`, which only reads the one saved line: no lock, so many users can ask at once). If it changed since the last answer, the conversation is reset so old answers don't mix with the new PDF. (Before the first answer there is nothing to compare, so nothing is reset.)
 3. It sends `POST /chat` with the question, up to the last 20 successful messages (max 12,000 characters) as history, the PDF the history belongs to, and the browser's anonymous user ID (required).
 
 ### Before answering (`backend/main.py`, `backend/limits.py`)
@@ -92,6 +92,7 @@ Saved state:
 
    The quotes (citations) are kept internal and not sent to the chat screen.
 10. **Save** (`/chat` only): an answer that passed every check on the first try (no retry, no code fix) is saved for 24 hours, at level 1 if it was the first question in the chat, and at level 2 unless it gives an item rate. Not saved: fallbacks and errors, answers that needed a retry, questions with phone numbers, emails, long numbers or links. The key includes the active PDF and a fingerprint of the answer code, prompts and model settings, so a new PDF or any rule change makes old answers stop matching. `DELETE /saved-answers` (admin key) clears them all; `GET /saved-answers` shows today's counts. `/debug/answer` never reuses or saves.
+11. **Timing and tokens** (M4 step 2, `backend/metrics.py`): one log line per question, `Question metrics: result=…; total=…s; rewrite=…s; search=…s; answer=…s; other=…s; ai_calls=…; tokens_in=…; tokens_cached=…; tokens_out=…`. It never contains the question or the answer. `/debug/answer` also returns these as `metrics`; `/chat` leaves them out.
 
 ### Back in the frontend
 
@@ -204,7 +205,8 @@ Interactive docs: http://localhost:8000/docs
 | `POST /chat` | Ask a question (used by the chat screen) |
 | `POST /voice/transcribe` | Voice step 1: recording in (raw request body, `X-User-Id` header), heard words out |
 | `POST /documents/upload` | Admin key. Upload and index a PDF (form field `file`) |
-| `GET /documents` | List indexed PDFs (name, pieces, pages, which is active) |
+| `GET /documents/active` | Which PDF is active: `{"active_document_id": "..."}`. Asked before every question; instant, no lock |
+| `GET /documents` | Admin key. List indexed PDFs (name, pieces, pages, which is active) |
 | `POST /documents/{document_id}/activate` | Admin key. Make a PDF the active one |
 | `DELETE /documents/{document_id}` | Admin key. Remove a PDF from the index |
 | `GET /saved-answers` | Admin key. Today's saved and reused answer counts per level |
@@ -289,7 +291,7 @@ Main limits in the code:
 | Voice recording | 1-30 s (31 s with margin), 2 MB, WAV / WebM / OGG / M4A | `voice_service.py`, `frontend/app.py` |
 | Speech-to-text request | 30 s timeout, 2 automatic retries | `call_speech_to_text` |
 | Heard words | 500 characters | `MAX_TRANSCRIPT_CHARS` |
-| Daily voice guard | 90% of 2,000 requests or 28,800 audio seconds | `voice_service.py` (counted in Redis) |
+| Daily voice guard | 90% of 100 recordings or 7,200 audio seconds (Groq's free limits; set in `.env` on a paid plan) | `voice_service.py` (counted in Redis) |
 | PDF upload | 10 MB, 100 pages | `pdf_service.py` |
 
 ---
@@ -306,6 +308,5 @@ Python 3.12, FastAPI + Uvicorn, Streamlit 1.68.0, Groq Python SDK and OpenAI Pyt
 - At integration: `identify_user` switches from the anonymous ID to the user ID from the verified login token (the verification method is a team question), and the bot moves to the team's Redis with their OK.
 - An app key, HTTPS, and the website's address allowed (CORS) before the website or apps call the API directly (voice safeguard 10).
 - Fewer tokens per question (shorter prompts, fewer passages): one question uses about 7,000 of Groq's free 8,000 tokens per minute (M4).
-- A light "which PDF is active?" check instead of `GET /documents` on every question.
 - A production Docker setup (no auto-reload, no mounted source code) and pinned package versions.
 - Decide whether user questions should appear in the logs (privacy).

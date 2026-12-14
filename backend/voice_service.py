@@ -96,11 +96,14 @@ MAX_TRANSCRIPT_CHARS = 500
 WHISPER_TIMEOUT_SECONDS = 30
 WHISPER_RETRIES = 2
 
-# Groq's free daily voice limits (checked 8 Dec 2026) and the share of
-# them after which voice pauses for the day (safeguard 8). Groq bills
-# at least 10 seconds for every request, so short questions count as 10.
-DAILY_AUDIO_SECONDS = env_number("VOICE_DAILY_AUDIO_SECONDS", 28800)
-DAILY_REQUESTS = env_number("VOICE_DAILY_REQUESTS", 2000)
+# Groq's free daily voice limits for whisper-large-v3, as shown on the
+# account's limits page (console.groq.com/settings/limits, 14 Dec 2026;
+# earlier taken from Groq's general docs as 28,800 s and 2,000), and the
+# share of them after which voice pauses for the day (safeguard 8). Groq
+# bills at least 10 seconds for every request, so short questions count
+# as 10. On a paid plan, set the plan's numbers in .env.
+DAILY_AUDIO_SECONDS = env_number("VOICE_DAILY_AUDIO_SECONDS", 7200)
+DAILY_REQUESTS = env_number("VOICE_DAILY_REQUESTS", 100)
 DAILY_GUARD_SHARE = env_number("VOICE_DAILY_GUARD_PERCENT", 90) / 100
 MIN_BILLED_SECONDS = 10.0
 

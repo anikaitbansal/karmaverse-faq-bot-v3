@@ -1551,7 +1551,8 @@ def submit_question(question, voice=False):
 
     try:
         document_response = requests.get(
-            f"{API_URL}/documents",
+            # M4 step 1: the light check (one saved line, no lock).
+            f"{API_URL}/documents/active",
             timeout=(5, 15),
         )
         document_response.raise_for_status()
