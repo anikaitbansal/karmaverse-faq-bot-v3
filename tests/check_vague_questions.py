@@ -121,6 +121,13 @@ CASES = [
      "routes": set(), "free": True},
     {"group": "offtopic", "q": "thanks, bye!", "expect": "answered",
      "routes": set(), "free": True},
+    # 14 Dec 2026 (M1 gap 2): acknowledgements and "no" get fixed replies
+    {"group": "offtopic", "q": "ok", "expect": "answered", "routes": set(),
+     "contains": ["Glad that helped"], "free": True},
+    {"group": "offtopic", "q": "theek hai", "expect": "answered", "routes": set(),
+     "contains": ["Glad that helped"], "free": True},
+    {"group": "offtopic", "q": "no thanks", "expect": "answered", "routes": set(),
+     "contains": ["whenever you need"], "free": True},
 
     # --- 4. Earning coins and pickups ---
     {"group": "earning", "q": "HOW TO GET COINS?", "expect": "answered", "routes": EARN},

@@ -1,6 +1,7 @@
 """Friendly replies to greetings and small talk (KAR-689).
 
-Messages like "Hi", "How are you?", "thanks" or "bye" are answered here
+Messages like "Hi", "How are you?", "thanks", "bye", "ok" or "no thanks"
+are answered here
 with a fixed reply, before the PDF search. This keeps the generic
 "couldn't find an answer" fallback for real questions only, and it uses
 no Groq quota.
@@ -56,6 +57,25 @@ SMALL_TALK_PATTERNS = {
         r"namaste|namaskar|namaskaar|ram ram|sat sri akal|salaam",
         r"नमस्ते|नमस्कार",
     ],
+    # M1 gap 2 (14 Dec 2026): a plain "no" after an answer. Checked before
+    # "acknowledge", and replied to first, so "no thanks" ends politely
+    # instead of asking "anything else?" again.
+    "decline": [
+        r"no(?:pe|o+)?|nah|nothing(?: else)?(?: for now)?",
+        r"thats (?:all|it)|that is (?:all|it)|all good|im good|i am good",
+        r"nahi+n?|nai+|nhi|bas(?: itna)?|kuch nahi+n?|kuch nhi",
+        r"नहीं|नही|बस|कुछ नहीं",
+    ],
+    # M1 gap 2: acknowledgements after an answer.
+    "acknowledge": [
+        r"o?kk*|ok(?:ay|ey|ie|i)?|okie dokie|k+",
+        r"got it|gotcha|understood|i see|noted|makes sense",
+        r"alright|all right|sure|fine|right|done|cool|great|nice|good|"
+        r"awesome|perfect|super|wow|amazing|helpful|that helps|that helped",
+        r"h+m+|m+h+m+|mm+|yes|yeah|yep|yup|ya|yea",
+        r"ac+h+a|acha|thi+k(?: hai| h)?|thee+k(?: hai| h)?|haa*n?|han|ji haa*n?",
+        r"ठीक(?: है)?|अच्छा|हाँ|हां",
+    ],
 }
 
 # Words that may sit next to a greeting without changing its meaning,
@@ -81,11 +101,22 @@ REPLIES = {
         "Goodbye! 👋 Come back anytime you have a question "
         "about KarmaVerse."
     ),
+    "acknowledge": "Glad that helped! Anything else about KarmaVerse?",
+    "decline": "Alright! I'm here whenever you need help with KarmaVerse. 🌱",
 }
 
 # When one message mixes kinds, the reply follows this order:
-# "thanks, bye" gets the goodbye, "hi, how are you" gets the how-are-you.
-REPLY_ORDER = ["bye", "thanks", "how_are_you", "greeting"]
+# "thanks, bye" gets the goodbye, "hi, how are you" gets the how-are-you,
+# "no thanks" gets the decline, "ok thanks" gets the thanks.
+REPLY_ORDER = [
+    "bye", "decline", "thanks", "how_are_you", "greeting", "acknowledge",
+]
+
+# Matching order: longer, more specific phrases first ("good morning" is a
+# greeting before "good" can be an acknowledgement).
+MATCH_ORDER = [
+    "how_are_you", "thanks", "bye", "greeting", "decline", "acknowledge",
+]
 
 COMPILED = {
     kind: [
@@ -120,7 +151,7 @@ def small_talk_kind(message: str) -> str | None:
 
     found = set()
 
-    for kind in ("how_are_you", "thanks", "bye", "greeting"):
+    for kind in MATCH_ORDER:
         for pattern in COMPILED[kind]:
             text, count = pattern.subn(" ", text)
 

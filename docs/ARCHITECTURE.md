@@ -60,7 +60,7 @@ Saved state:
 ### In the backend (`backend/rag_service.py`, `answer_from_active_pdf`)
 
 1. **Check the request:** the question length, that a PDF is active, and that the history belongs to the active PDF (otherwise the history is ignored).
-   - **Small talk first:** if the whole message is a greeting or small talk ("hi", "how are you?", "thanks", "bye"), `backend/small_talk.py` returns a fixed friendly reply straight away (status `answered`, no buttons). No PDF search and no Groq call. A greeting mixed with a real question goes through the normal steps below.
+   - **Small talk first:** if the whole message is a greeting or small talk ("hi", "how are you?", "thanks", "bye", "ok", "cool", "theek hai", "no thanks"), `backend/small_talk.py` returns a fixed friendly reply straight away (status `answered`, no buttons). No PDF search and no Groq call. A greeting mixed with a real question goes through the normal steps below.
    - **Saved answer, level 1** (`/chat` only, `backend/saved_answers.py`): if this is the first question in the chat and exactly the same question (ignoring capitals, punctuation and extra spaces) was answered well in the last 24 hours, that answer is returned. No Groq call.
 2. **Groq call 1, rewrite:** turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). It also:
    - sorts money questions into item value, coin value, cash-out or balance;

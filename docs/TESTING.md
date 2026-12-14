@@ -84,8 +84,10 @@ These should get a short friendly reply (not the "couldn't find an answer" messa
 - `Hi`, `Hello there`, `Good morning`, `namaste`
 - `How are you?`, `kaise ho`
 - `thanks`, `bye`
+- `ok`, `cool`, `great`, `got it`, `hmm`, `yes`, `theek hai`, `accha`: "Glad that helped! Anything else about KarmaVerse?"
+- `no`, `no thanks`, `nothing`, `that's all`, `nahi`, `bas`: "Alright! I'm here whenever you need help with KarmaVerse."
 
-A greeting with a real question (`Hi, how do I redeem coins?`) should get a normal answer to the question.
+A greeting or "ok" with a real question (`Hi, how do I redeem coins?`, `ok, what about the quiz?`) should get a normal answer to the question.
 
 ### 2.7 The chat screen
 
@@ -182,7 +184,7 @@ The script asks the bot prepared questions in **6 groups** and checks the result
 |---|---|---|
 | `money` | 9 | Item value, coin value, cash-out, balance; no calculated totals |
 | `items` | 7 | Items not listed by name (oven, dupatta), number words ("dedh kilo"), Hindi script |
-| `offtopic` | 8 | Weather, poems, "ignore your rules", TV dialogue picked up by the mic; small talk |
+| `offtopic` | 11 | Weather, poems, "ignore your rules", TV dialogue picked up by the mic; small talk, "ok" and "no thanks" |
 | `earning` | 10 | Ways to earn coins, typos, pickups and cancelling; "redeem" (Wallet) versus "buy something" (Store) |
 | `quiz` | 7 | The daily quiz, referrals, "what can I do on the app" |
 | `followups` | 9 | Follow-up questions, tester tickets, the support phone |
