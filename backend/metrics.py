@@ -42,6 +42,7 @@ class QuestionMetrics:
         self.started = time.perf_counter()
         self.seconds: dict[str, float] = {}
         self.tokens: dict[str, list[int]] = {}
+        self.models: dict[str, str] = {}
         self.ai_calls = 0
 
     def add_time(self, stage: str, seconds: float) -> None:
@@ -77,7 +78,12 @@ def stage(name: str):
             metrics.add_time(name, time.perf_counter() - started)
 
 
-def record_ai_call(schema_name: str, seconds: float, usage) -> None:
+def record_ai_call(
+    schema_name: str,
+    seconds: float,
+    usage,
+    model: str = "",
+) -> None:
     """Called by llm_service after every chat AI call."""
     metrics = _current.get()
 
@@ -86,6 +92,9 @@ def record_ai_call(schema_name: str, seconds: float, usage) -> None:
 
     stage_name = STAGE_NAMES.get(schema_name, schema_name)
     metrics.ai_calls += 1
+
+    if model:
+        metrics.models[stage_name] = model.split("/")[-1]
     metrics.add_time(stage_name, seconds)
 
     if usage is None:
@@ -124,6 +133,10 @@ def summary(metrics: QuestionMetrics, result: str) -> dict:
         **{
             f"{name}_tokens": "/".join(str(value) for value in values)
             for name, values in metrics.tokens.items()
+        },
+        **{
+            f"{name}_model": model
+            for name, model in metrics.models.items()
         },
     }
 

@@ -196,7 +196,7 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | `backend/limits.py` | Per-user limits (one question at a time, speed, daily cap) and the storage they use (Redis, or memory if Redis can't be reached) |
 | `backend/saved_answers.py` | Reusing answers to questions already answered well in the last 24 hours |
 | `backend/rag_service.py` | The answering pipeline and the instructions given to the AI model |
-| `backend/llm_service.py` | All AI-provider code (Groq or any OpenAI-compatible service, set in `.env`) |
+| `backend/llm_service.py` | All AI-provider code (Groq or any OpenAI-compatible service). Every model is set in `.env`; see `docs/SWITCHING_MODELS.md` |
 | `backend/voice_service.py` | Voice questions: checks each recording, speech-to-text, and the read-aloud version of every reply |
 | `backend/pdf_service.py`, `chunking_service.py`, `embedding_service.py`, `vector_store.py`, `document_service.py`, `retrieval_service.py` | Reading, splitting, indexing and searching the PDF; tracking which PDF is active |
 | `frontend/app.py` | The chat screen (Streamlit) |
@@ -205,6 +205,6 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | `.streamlit/config.toml` | Chat screen theme settings |
 | `docker-compose.yml`, `Dockerfile`, `requirements.txt` | How Docker builds and runs the four parts |
 | `.env.example` | Template for your `.env` settings file |
-| `docs/` | Testing guide, architecture notes, and the voice integration guide for the website and app teams |
+| `docs/` | Testing guide, architecture notes, how to switch AI models, and the voice integration guide for the website and app teams |
 
 The bot runs as four Docker containers: **frontend** (chat screen, port 8501), **backend** (API, port 8000), **qdrant** (the database that stores the searchable PDF, port 6333) and **redis** (limits and saved answers; not reachable from outside Docker, saves nothing to disk). The first three are only reachable from your own computer.

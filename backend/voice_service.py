@@ -23,8 +23,11 @@ Privacy: the recording is kept in memory for this one request only. It
 is never written to disk, and only the heard words are returned.
 
 The speech-to-text provider is set in .env (STT_PROVIDER, STT_MODEL,
-STT_API_KEY, STT_BASE_URL); see llm_service.py. Nothing else in the bot
-talks to the speech provider.
+STT_API_KEY, STT_BASE_URL, STT_RESPONSE_FORMAT); see llm_service.py.
+Nothing else in the bot talks to the speech provider. With
+STT_RESPONSE_FORMAT=json (for models that don't give per-part scores),
+the checks below that use Whisper's own scores are skipped; the loudness
+and voice checks still run.
 
 The per-user locks and limits are in backend/limits.py. They and the
 daily voice allowance are kept in the shared store (Redis) since M3, so
@@ -47,9 +50,12 @@ from backend.llm_service import (
     API_ERRORS,
     STATUS_ERRORS,
     GenerationUnavailableError,
+    has_learned,
+    learn,
     make_client,
     provider_label,
     provider_settings,
+    role_option,
 )
 from backend.limits import (
     LIMIT_ERRORS,
@@ -441,39 +447,61 @@ def call_speech_to_text(wav_16k: bytes) -> dict:
         max_retries=WHISPER_RETRIES,
     )
 
-    try:
-        result = client.audio.transcriptions.create(
-            model=settings["model"],
-            file=("question.wav", wav_16k, "audio/wav"),
-            prompt=WORD_HINT,
-            language=WHISPER_LANGUAGE,
-            response_format="verbose_json",
-            temperature=0,
-        )
+    response_format = (
+        role_option("stt", "RESPONSE_FORMAT") or "verbose_json"
+    ).lower()
 
-    except STATUS_ERRORS as error:
-        body = ""
+    # A model that rejects verbose_json (HTTP 400 naming it) is asked for
+    # plain json from then on; see "Self-adjusting" in llm_service.py.
+    for attempt in range(2):
+        if has_learned(settings, "json"):
+            response_format = "json"
+
         try:
-            body = error.response.text[:300]
-        except Exception:
-            pass
-        logger.warning(
-            "%s speech-to-text error: status=%s body=%s",
-            provider_label(settings),
-            error.status_code,
-            body,
-        )
-        raise VoiceError(
-            "voice_busy", f"HTTP {error.status_code}"
-        ) from None
+            result = client.audio.transcriptions.create(
+                model=settings["model"],
+                file=("question.wav", wav_16k, "audio/wav"),
+                prompt=WORD_HINT,
+                language=WHISPER_LANGUAGE,
+                response_format=response_format,
+                temperature=0,
+            )
+            break
 
-    except API_ERRORS as error:
-        logger.warning(
-            "%s speech-to-text unreachable or timed out: %s",
-            provider_label(settings),
-            error,
-        )
-        raise VoiceError("voice_busy", "unreachable") from None
+        except STATUS_ERRORS as error:
+            body = ""
+            try:
+                body = error.response.text[:300]
+            except Exception:
+                pass
+            logger.warning(
+                "%s speech-to-text error: status=%s model=%s body=%s",
+                provider_label(settings),
+                error.status_code,
+                settings["model"],
+                body,
+            )
+
+            if (
+                attempt == 0
+                and error.status_code in (400, 422)
+                and response_format != "json"
+                and ("verbose_json" in body or "response_format" in body)
+            ):
+                learn(settings, "json", "verbose_json", "STT_RESPONSE_FORMAT=json")
+                continue
+
+            raise VoiceError(
+                "voice_busy", f"HTTP {error.status_code}"
+            ) from None
+
+        except API_ERRORS as error:
+            logger.warning(
+                "%s speech-to-text unreachable or timed out: %s",
+                provider_label(settings),
+                error,
+            )
+            raise VoiceError("voice_busy", "unreachable") from None
 
     return as_dict(result)
 

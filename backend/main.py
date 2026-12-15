@@ -37,6 +37,7 @@ from backend.rag_service import (
     answer_from_active_pdf,
 )
 from backend.retrieval_service import retrieve_chunks
+from backend.llm_service import describe_models, models_line
 from backend.saved_answers import clear_saved_answers, saved_answer_stats
 from backend.schemas import (
     ChatRequest,
@@ -97,6 +98,11 @@ app = FastAPI(
     ),
     version="1.8.0",
 )
+
+
+# One log line after every start, so a model switch in .env is easy to
+# confirm ("docker compose logs backend"). Keys are never shown.
+logger.warning("AI models in use: %s", models_line())
 
 
 class RequestTooLarge(Exception):
@@ -343,6 +349,14 @@ def delete_pdf(
     )
 
 
+@app.get("/debug/models", dependencies=[Depends(require_debug_routes)])
+def debug_models():
+    """Which provider and model each AI job uses (answers, rewrite, voice),
+    read from .env. Keys are never shown, only whether one is set. Used
+    after switching a model: tests/check_vague_questions.py --models."""
+    return describe_models()
+
+
 @app.post("/debug/retrieve", dependencies=[Depends(require_debug_routes)])
 def debug_retrieve(request: ChatRequest):
     """Raw retrieval without question normalization."""
@@ -540,4 +554,4 @@ async def voice_transcribe(
         raise HTTPException(
             status_code=error.status,
             detail=error.public(),
-        ) from None
+        ) from None

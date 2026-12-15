@@ -60,13 +60,24 @@ FINGERPRINT_FILES = (
     BACKEND / "saved_answers.py",
     BACKEND.parent / "data" / "navigation_routes.json",
 )
+# Any change to the AI models or their tuning starts a new generation, so
+# no answer written by the old model is reused.
 FINGERPRINT_SETTINGS = (
     "GROQ_MODEL",
     "CHAT_MODEL",
     "CHAT_PROVIDER",
+    "CHAT_BASE_URL",
     "CHAT_REASONING_EFFORT",
+    "CHAT_TEMPERATURE",
+    "CHAT_OUTPUT_FORMAT",
     "GROQ_REASONING_EFFORT",
     "RAG_MIN_SCORE",
+    "REWRITE_MODEL",
+    "REWRITE_PROVIDER",
+    "REWRITE_BASE_URL",
+    "REWRITE_REASONING_EFFORT",
+    "REWRITE_TEMPERATURE",
+    "REWRITE_OUTPUT_FORMAT",
 )
 
 PERSONAL_DETAILS = re.compile(

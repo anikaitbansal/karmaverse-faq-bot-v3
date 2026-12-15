@@ -1,30 +1,47 @@
-"""One place for talking to AI providers (M2, Dec 2026).
+"""One place for talking to AI providers (M2, Dec 2026; switchboard M4).
 
-Everything that calls an AI service goes through this file, so the
-provider can be changed in .env without touching the rest of the bot.
+Everything that calls an AI service goes through this file, so every
+model can be changed in .env without touching the rest of the bot.
 
-Two kinds of AI service are used:
-- "chat": rewrites questions and writes answers (default: Groq,
-  openai/gpt-oss-20b).
-- "stt" (speech to text): turns a spoken question into text
-  (default: Groq, whisper-large-v3). Used by voice_service.py.
+Three AI jobs ("roles"), each with its own settings:
+- "chat" (CHAT_*): writes the answers. Default: Groq, GROQ_MODEL.
+- "rewrite" (REWRITE_*): turns the latest message into a standalone
+  search question. Default: Groq, openai/gpt-oss-20b; any setting that
+  is missing is taken from the chat settings. If this model fails, the
+  chat model does the rewrite instead.
+- "stt" (STT_*, speech to text): turns a spoken question into text.
+  Default: Groq, whisper-large-v3. Used by voice_service.py.
 
 Providers:
 - "groq" (default): Groq's own Python package.
 - "openai_compatible": any service that follows the OpenAI API format
-  (OpenAI itself, Groq's paid tier, self-hosted Whisper servers, ...).
-  Needs a base URL, for example https://api.openai.com/v1
+  (OpenAI, Google Gemini, OpenRouter, Claude's test address, a rented GPU
+  running vLLM or Ollama, ...). Needs a base URL.
 
-Settings (all optional except the key; .env files from v2 keep working):
-    CHAT_PROVIDER, CHAT_API_KEY, CHAT_MODEL, CHAT_BASE_URL
-    STT_PROVIDER,  STT_API_KEY,  STT_MODEL,  STT_BASE_URL
+Settings per role (PREFIX = CHAT, REWRITE or STT):
+    PREFIX_PROVIDER, PREFIX_API_KEY, PREFIX_MODEL, PREFIX_BASE_URL
+Tuning per text role (CHAT or REWRITE; REWRITE falls back to CHAT):
+    PREFIX_TEMPERATURE       0 (default), or "off" to leave it out
+    PREFIX_REASONING_EFFORT  e.g. low; "off" to leave it out. Sent to
+                             gpt-oss models (default low) and to any model
+                             when set.
+    PREFIX_OUTPUT_FORMAT     json_schema (default) or json_object
+Tuning for voice:
+    STT_RESPONSE_FORMAT      verbose_json (default) or json
 If a key or model is not set, the old GROQ_API_KEY / GROQ_MODEL are used.
+
+Self-adjusting: if a model rejects one of the optional settings above
+(HTTP 400 naming it), the bot leaves that setting out for that model from
+then on, logs it once, and retries. So a new model usually works with only
+its name, key and address set.
 """
 
 import json
 import logging
 import os
+import re
 import time
+from urllib.parse import urlparse
 
 import groq
 import openai
@@ -36,14 +53,25 @@ from backend.metrics import record_ai_call
 logger = logging.getLogger(__name__)
 
 PROVIDERS = ("groq", "openai_compatible")
+ROLE_PREFIX = {"chat": "CHAT", "rewrite": "REWRITE", "stt": "STT"}
 
 DEFAULT_CHAT_MODEL = "openai/gpt-oss-20b"
 DEFAULT_STT_MODEL = "whisper-large-v3"
+# M4 step 3B: the question-rewrite step runs on a smaller, faster model.
+# On Groq each model has its own daily allowance, so the main model's is
+# left for answers. Set REWRITE_MODEL=same to use the chat model for both.
+DEFAULT_REWRITE_MODEL = "openai/gpt-oss-20b"
+
+OFF_WORDS = ("off", "none", "no", "false", "default")
 
 # Both SDKs are generated from the same template, so their error classes
 # have the same names and meaning. Catching both keeps the callers simple.
 STATUS_ERRORS = (groq.APIStatusError, openai.APIStatusError)
 API_ERRORS = (groq.APIError, openai.APIError)
+
+# What each model turned out not to accept, learned from its HTTP 400
+# replies (see the module notes). Kept until the backend restarts.
+_LEARNED: dict[tuple, set[str]] = {}
 
 
 class GenerationUnavailableError(Exception):
@@ -54,22 +82,14 @@ class InvalidGeneratedAnswerError(Exception):
     """The AI service answered, but not in the expected format."""
 
 
-def provider_settings(kind: str) -> dict:
-    """Read the provider settings for "chat" or "stt" from the environment."""
-    prefix = "CHAT" if kind == "chat" else "STT"
-    default_model = (
-        os.getenv("GROQ_MODEL", DEFAULT_CHAT_MODEL)
-        if kind == "chat"
-        else DEFAULT_STT_MODEL
-    )
+# --- Settings ----------------------------------------------------------------
 
-    settings = {
-        "provider": (os.getenv(f"{prefix}_PROVIDER") or "groq").strip().lower(),
-        "api_key": os.getenv(f"{prefix}_API_KEY") or os.getenv("GROQ_API_KEY"),
-        "model": os.getenv(f"{prefix}_MODEL") or default_model,
-        "base_url": os.getenv(f"{prefix}_BASE_URL") or None,
-    }
+def _env(name: str) -> str | None:
+    value = os.getenv(name)
+    return value.strip() if value and value.strip() else None
 
+
+def _check(settings: dict, prefix: str, kind: str) -> dict:
     if settings["provider"] not in PROVIDERS:
         raise GenerationUnavailableError(
             f"{prefix}_PROVIDER must be one of: {', '.join(PROVIDERS)}."
@@ -78,8 +98,13 @@ def provider_settings(kind: str) -> dict:
     if not settings["api_key"] or not settings["model"]:
         raise GenerationUnavailableError(
             f"The {kind} API key or model is missing. "
-            "Set GROQ_API_KEY (or "
-            f"{prefix}_API_KEY and {prefix}_MODEL) in .env."
+            + (
+                "Set REWRITE_API_KEY and REWRITE_MODEL in .env, or remove "
+                "the REWRITE_ lines to use the answers model."
+                if prefix == "REWRITE"
+                else "Set GROQ_API_KEY (or "
+                f"{prefix}_API_KEY and {prefix}_MODEL) in .env."
+            )
         )
 
     if settings["provider"] == "openai_compatible" and not settings["base_url"]:
@@ -91,12 +116,200 @@ def provider_settings(kind: str) -> dict:
     return settings
 
 
+def provider_settings(kind: str) -> dict:
+    """Read the provider settings for "chat" or "stt" from the environment."""
+    prefix = "CHAT" if kind == "chat" else "STT"
+    default_model = (
+        _env("GROQ_MODEL") or DEFAULT_CHAT_MODEL
+        if kind == "chat"
+        else DEFAULT_STT_MODEL
+    )
+
+    settings = {
+        "role": kind,
+        "provider": (_env(f"{prefix}_PROVIDER") or "groq").lower(),
+        "api_key": _env(f"{prefix}_API_KEY") or _env("GROQ_API_KEY"),
+        "model": _env(f"{prefix}_MODEL") or default_model,
+        "base_url": _env(f"{prefix}_BASE_URL"),
+    }
+
+    return _check(settings, prefix, kind)
+
+
+def rewrite_settings() -> dict | None:
+    """Settings for the rewrite step, or None to use the chat settings.
+
+    Missing REWRITE_ lines are taken from the chat settings. On Groq the
+    rewrite defaults to the small model; on another provider it uses the
+    chat model unless REWRITE_MODEL is set.
+    """
+    raw_model = os.getenv("REWRITE_MODEL")
+
+    if raw_model is not None and raw_model.strip().lower() in ("", "same", "chat"):
+        return None
+
+    chat = provider_settings("chat")
+    provider = (_env("REWRITE_PROVIDER") or chat["provider"]).lower()
+    same_provider = provider == chat["provider"] and not _env("REWRITE_BASE_URL")
+
+    model = _env("REWRITE_MODEL")
+
+    if not model:
+        if provider == "groq":
+            model = DEFAULT_REWRITE_MODEL
+        elif same_provider:
+            model = chat["model"]
+
+    settings = {
+        "role": "rewrite",
+        "provider": provider,
+        "api_key": _env("REWRITE_API_KEY") or (
+            chat["api_key"] if same_provider
+            else _env("GROQ_API_KEY") if provider == "groq"
+            else None
+        ),
+        "model": model,
+        "base_url": _env("REWRITE_BASE_URL") or (
+            chat["base_url"] if same_provider else None
+        ),
+    }
+
+    _check(settings, "REWRITE", "rewrite")
+
+    if all(settings[key] == chat[key]
+           for key in ("provider", "api_key", "model", "base_url")):
+        return None
+
+    return settings
+
+
+def role_option(role: str, name: str) -> str | None:
+    """A tuning setting such as CHAT_TEMPERATURE. REWRITE_ falls back to
+    CHAT_; the reasoning setting also to its older GROQ_ name."""
+    value = _env(f"{ROLE_PREFIX[role]}_{name}")
+
+    if value is None and role == "rewrite":
+        value = _env(f"CHAT_{name}")
+
+    if value is None and role != "stt" and name == "REASONING_EFFORT":
+        value = _env("GROQ_REASONING_EFFORT")
+
+    return value
+
+
+def rewrite_model() -> str | None:
+    """Name of the separate rewrite model, or None (kept for old callers)."""
+    try:
+        settings = rewrite_settings()
+    except GenerationUnavailableError:
+        return None
+
+    return settings["model"] if settings else None
+
+
 def provider_label(settings: dict) -> str:
     """Name used in log lines: "Groq" for Groq, else the base URL's host."""
     if settings["provider"] == "groq":
         return "Groq"
 
     return f"Provider ({settings['base_url']})"
+
+
+def _learned(settings: dict) -> set[str]:
+    key = (settings["provider"], settings["base_url"], settings["model"])
+    return _LEARNED.setdefault(key, set())
+
+
+def learn(settings: dict, what: str, rejected: str, setting: str) -> None:
+    """Remember that this model does not accept something, and say so once."""
+    _learned(settings).add(what)
+    logger.warning(
+        "%s model %s did not accept %s; adjusted for this model until the "
+        "backend restarts (%s in .env skips this check).",
+        provider_label(settings),
+        settings["model"],
+        rejected,
+        setting,
+    )
+
+
+def has_learned(settings: dict, what: str) -> bool:
+    return what in _learned(settings)
+
+
+def describe_models() -> dict:
+    """Which provider and model each AI job uses right now (no keys)."""
+
+    def public(settings: dict) -> dict:
+        info = {
+            "provider": settings["provider"],
+            "model": settings["model"],
+            "address": (
+                urlparse(settings["base_url"]).netloc
+                if settings["base_url"] else "groq default"
+            ),
+            "key_set": bool(settings["api_key"]),
+        }
+        learned = sorted(_learned(settings))
+        if learned:
+            info["adjusted"] = learned
+        return info
+
+    def tuning(role: str) -> dict:
+        return {
+            "temperature": role_option(role, "TEMPERATURE") or "0",
+            "reasoning_effort": role_option(role, "REASONING_EFFORT")
+            or "low on gpt-oss models, otherwise not sent",
+            "output_format": role_option(role, "OUTPUT_FORMAT") or "json_schema",
+        }
+
+    report = {}
+
+    try:
+        report["answers"] = {**public(provider_settings("chat")), **tuning("chat")}
+    except GenerationUnavailableError as error:
+        report["answers"] = {"problem": str(error)}
+
+    try:
+        rewrite = rewrite_settings()
+        report["rewrite"] = (
+            {**public(rewrite), **tuning("rewrite"),
+             "if_it_fails": "the answers model does the rewrite"}
+            if rewrite else "same as answers"
+        )
+    except GenerationUnavailableError as error:
+        report["rewrite"] = {
+            "problem": str(error),
+            "meanwhile": "the answers model does the rewrite",
+        }
+
+    try:
+        report["voice"] = {
+            **public(provider_settings("stt")),
+            "response_format": role_option("stt", "RESPONSE_FORMAT")
+            or "verbose_json",
+        }
+    except GenerationUnavailableError as error:
+        report["voice"] = {"problem": str(error)}
+
+    return report
+
+
+def models_line() -> str:
+    """One short line for the log: which model does each AI job."""
+
+    def short(part) -> str:
+        if isinstance(part, str):
+            return part
+        if "problem" in part:
+            return f"PROBLEM: {part['problem']}"
+        where = "" if part["provider"] == "groq" else f" at {part['address']}"
+        return f"{part['provider']} {part['model']}{where}"
+
+    report = describe_models()
+    return "; ".join(
+        f"{job}={short(report[job])}" for job in ("answers", "rewrite", "voice")
+    )
 
 
 def make_client(settings: dict, timeout: float, max_retries: int = 3):
@@ -120,15 +333,48 @@ def make_client(settings: dict, timeout: float, max_retries: int = 3):
     return openai.OpenAI(**options)
 
 
-def call_structured(
+# --- Text calls --------------------------------------------------------------
+
+def _is_off(value: str | None) -> bool:
+    return bool(value) and value.lower() in OFF_WORDS
+
+
+def _build_request(
+    settings: dict,
     system_prompt: str,
     payload: dict,
     response_model: type[BaseModel],
     schema_name: str,
-) -> BaseModel:
-    """Ask the chat model for a reply that matches a JSON schema."""
-    settings = provider_settings("chat")
+) -> tuple[dict, set[str]]:
+    """The request for this model, and which optional parts it contains."""
+    role = settings.get("role", "chat")
     model_name = settings["model"]
+    schema = response_model.model_json_schema()
+    sent = set()
+
+    output_format = (role_option(role, "OUTPUT_FORMAT") or "json_schema").lower()
+    if has_learned(settings, "json_object"):
+        output_format = "json_object"
+
+    if output_format == "json_object":
+        # The schema goes into the instructions instead; the reply is still
+        # checked against it below.
+        system_prompt = (
+            f"{system_prompt}\n\nReply with one JSON object only, no other "
+            "text. It must match this JSON schema exactly:\n"
+            f"{json.dumps(schema, ensure_ascii=False)}"
+        )
+        response_format = {"type": "json_object"}
+    else:
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": schema_name,
+                "strict": True,
+                "schema": schema,
+            },
+        }
+        sent.add("json_schema")
 
     request = {
         "model": model_name,
@@ -145,58 +391,136 @@ def call_structured(
                 ),
             },
         ],
-        "temperature": 0,
-        "max_completion_tokens": 4096,
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": schema_name,
-                "strict": True,
-                "schema": (
-                    response_model.model_json_schema()
-                ),
-            },
-        },
+        "response_format": response_format,
     }
+
+    if has_learned(settings, "max_tokens"):
+        request["max_tokens"] = 4096
+    else:
+        request["max_completion_tokens"] = 4096
+        sent.add("max_completion_tokens")
+
+    temperature = role_option(role, "TEMPERATURE")
+    if not _is_off(temperature) and not has_learned(settings, "no_temperature"):
+        try:
+            request["temperature"] = float(temperature) if temperature else 0
+        except ValueError:
+            request["temperature"] = 0
+        sent.add("temperature")
 
     # gpt-oss models think before answering; low effort is plenty for FAQ
     # lookups and keeps responses fast and inside free-tier token limits.
-    if "gpt-oss" in model_name:
-        request["reasoning_effort"] = (
-            os.getenv("CHAT_REASONING_EFFORT")
-            or os.getenv("GROQ_REASONING_EFFORT")
-            or "low"
-        )
+    effort = role_option(role, "REASONING_EFFORT")
+    if (
+        not _is_off(effort)
+        and not has_learned(settings, "no_reasoning_effort")
+        and (effort or "gpt-oss" in model_name)
+    ):
+        request["reasoning_effort"] = effort or "low"
+        sent.add("reasoning_effort")
 
+    return request, sent
+
+
+def _adjust_for(settings: dict, body: str, sent: set[str]) -> bool:
+    """After an HTTP 400: if it names an optional part this model does not
+    accept, remember that and return True (the call is then retried)."""
+    prefix = ROLE_PREFIX[settings.get("role", "chat")]
+    text = body.lower()
+
+    if "reasoning_effort" in sent and "reasoning_effort" in text:
+        learn(settings, "no_reasoning_effort", "reasoning_effort",
+              f"{prefix}_REASONING_EFFORT=off")
+        return True
+
+    if "temperature" in sent and "temperature" in text:
+        learn(settings, "no_temperature", "temperature",
+              f"{prefix}_TEMPERATURE=off")
+        return True
+
+    if "json_schema" in sent and (
+        "json_schema" in text or "response_format" in text
+        or "response format" in text or "structured" in text
+    ):
+        learn(settings, "json_object", "json_schema output",
+              f"{prefix}_OUTPUT_FORMAT=json_object")
+        return True
+
+    if "max_completion_tokens" in sent and "max_completion_tokens" in text:
+        learn(settings, "max_tokens", "max_completion_tokens",
+              "nothing")
+        return True
+
+    return False
+
+
+def _json_text(content: str) -> str:
+    """The JSON part of a reply (some models wrap it in ``` fences)."""
+    text = content.strip()
+    fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+    return fenced.group(1) if fenced else text
+
+
+def call_structured(
+    system_prompt: str,
+    payload: dict,
+    response_model: type[BaseModel],
+    schema_name: str,
+    settings: dict | None = None,
+    max_retries: int = 3,
+) -> BaseModel:
+    """Ask the chat model (or the model in `settings`, e.g. the rewrite
+    model) for a reply that matches a JSON schema."""
+    if settings is None:
+        settings = provider_settings("chat")
+
+    model_name = settings["model"]
     completion = None
     started = time.perf_counter()
+    format_retried = False
 
     # A reply that breaks the JSON schema (HTTP 400 json_validate_failed)
-    # is retried once here.
-    for attempt in range(2):
+    # is retried once here; so is each optional setting a model rejects.
+    for attempt in range(6):
+        request, sent = _build_request(
+            settings, system_prompt, payload, response_model, schema_name
+        )
+
         try:
-            with make_client(settings, timeout=60) as client:
+            with make_client(
+                settings,
+                timeout=60,
+                max_retries=max_retries,
+            ) as client:
                 completion = client.chat.completions.create(**request)
             break
 
         except STATUS_ERRORS as error:
-            body = str(getattr(error, "body", "") or error)[:300]
+            full_body = str(getattr(error, "body", "") or error)
+            body = full_body[:300]
             # "Groq error" keeps the wording the testing guide searches for.
             logger.warning(
-                "%s error: status=%s; schema=%s; attempt=%s; body=%s",
+                "%s error: status=%s; schema=%s; model=%s; attempt=%s; body=%s",
                 provider_label(settings),
                 error.status_code,
                 schema_name,
+                model_name,
                 attempt + 1,
                 body,
             )
 
-            if error.status_code == 400 and "json_validate_failed" in body:
-                if attempt == 0:
+            if error.status_code == 400 and "json_validate_failed" in full_body:
+                if not format_retried:
+                    format_retried = True
                     continue
                 raise InvalidGeneratedAnswerError(
                     "The model reply did not match the expected format."
                 ) from None
+
+            if error.status_code in (400, 422) and _adjust_for(
+                settings, full_body, sent
+            ):
+                continue
 
             raise GenerationUnavailableError(
                 f"Chat request failed (HTTP {error.status_code}). "
@@ -215,11 +539,17 @@ def call_structured(
                 "timed out."
             ) from None
 
+    if completion is None:
+        raise GenerationUnavailableError(
+            "The chat request kept failing; see the log lines above."
+        )
+
     # M4 step 2: time and tokens of this call (backend/metrics.py).
     record_ai_call(
         schema_name,
         time.perf_counter() - started,
         getattr(completion, "usage", None),
+        model_name,
     )
 
     if not completion.choices:
@@ -236,7 +566,7 @@ def call_structured(
 
     try:
         return response_model.model_validate_json(
-            choice.message.content or ""
+            _json_text(choice.message.content or "")
         )
 
     except ValidationError:

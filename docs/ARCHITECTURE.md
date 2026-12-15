@@ -16,7 +16,7 @@ The bot runs as four Docker containers, started together by `docker-compose.yml`
 | `karmaverse-faqbot-redis` | Per-user limits, voice counters and saved answers (Redis 7.4). Only reachable inside Docker; nothing saved to disk; 64 MB cap | none | `backend/limits.py`, `backend/saved_answers.py` |
 
 Outside services:
-- **Groq** (cloud) runs the AI model (`openai/gpt-oss-120b` is the tested choice, set in `.env`; `openai/gpt-oss-20b` if none is set). The backend calls it twice per question. For voice questions Groq also runs speech-to-text (`whisper-large-v3`), once per recording. All provider code is in `backend/llm_service.py`, so either can be switched to another provider in `.env` (section 6).
+- **Groq** (cloud) runs the AI model (`openai/gpt-oss-120b` is the tested choice, set in `.env`; `openai/gpt-oss-20b` if none is set). The backend calls it twice per question. For voice questions Groq also runs speech-to-text (`whisper-large-v3`), once per recording. All provider code is in `backend/llm_service.py`, so each of the three AI jobs (answers, rewrite, voice) can be switched to another model or provider in `.env` with no code change (section 7 and [`SWITCHING_MODELS.md`](SWITCHING_MODELS.md)).
 - **The embedding model** `BAAI/bge-small-en-v1.5` turns text into numbers for searching. It runs **inside** the backend container (no internet call after the first download) and is cached in the `embedding_cache` Docker volume.
 
 ```
@@ -62,7 +62,7 @@ Saved state:
 1. **Check the request:** the question length, that a PDF is active, and that the history belongs to the active PDF (otherwise the history is ignored).
    - **Small talk first:** if the whole message is a greeting or small talk ("hi", "how are you?", "thanks", "bye", "ok", "cool", "theek hai", "no thanks"), `backend/small_talk.py` returns a fixed friendly reply straight away (status `answered`, no buttons). No PDF search and no Groq call. A greeting mixed with a real question goes through the normal steps below.
    - **Saved answer, level 1** (`/chat` only, `backend/saved_answers.py`): if this is the first question in the chat and exactly the same question (ignoring capitals, punctuation and extra spaces) was answered well in the last 24 hours, that answer is returned. No Groq call.
-2. **Groq call 1, rewrite:** turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). It also:
+2. **Groq call 1, rewrite** (on `gpt-oss-20b` since M4 step 3B, set by the `REWRITE_` lines; if it is busy, out of quota or wrongly set up, the main model does it): turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). It also:
    - sorts money questions into item value, coin value, cash-out or balance;
    - turns number words into digits ("dedh kilo" becomes 1.5 kg);
    - adds a category hint for items the PDF may not name ("old oven" gets "search hint: large appliances").
@@ -92,7 +92,7 @@ Saved state:
 
    The quotes (citations) are kept internal and not sent to the chat screen.
 10. **Save** (`/chat` only): an answer that passed every check on the first try (no retry, no code fix) is saved for 24 hours, at level 1 if it was the first question in the chat, and at level 2 unless it gives an item rate. Not saved: fallbacks and errors, answers that needed a retry, questions with phone numbers, emails, long numbers or links. The key includes the active PDF and a fingerprint of the answer code, prompts and model settings, so a new PDF or any rule change makes old answers stop matching. `DELETE /saved-answers` (admin key) clears them all; `GET /saved-answers` shows today's counts. `/debug/answer` never reuses or saves.
-11. **Timing and tokens** (M4 step 2, `backend/metrics.py`): one log line per question, `Question metrics: result=…; total=…s; rewrite=…s; search=…s; answer=…s; other=…s; ai_calls=…; tokens_in=…; tokens_cached=…; tokens_out=…`. It never contains the question or the answer. `/debug/answer` also returns these as `metrics`; `/chat` leaves them out.
+11. **Timing and tokens** (M4 step 2, `backend/metrics.py`): one log line per question, `Question metrics: result=…; total=…s; rewrite=…s; search=…s; answer=…s; other=…s; ai_calls=…; tokens_in=…; tokens_cached=…; tokens_out=…; rewrite_model=…; answer_model=…`. Tokens are per model, and each Groq model has its own allowance. It never contains the question or the answer. `/debug/answer` also returns these as `metrics`; `/chat` leaves them out.
 
 ### Back in the frontend
 
@@ -211,6 +211,7 @@ Interactive docs: http://localhost:8000/docs
 | `DELETE /documents/{document_id}` | Admin key. Remove a PDF from the index |
 | `GET /saved-answers` | Admin key. Today's saved and reused answer counts per level |
 | `DELETE /saved-answers` | Admin key. Clear all saved answers |
+| `GET /debug/models` | Testing only (`DEBUG_ROUTES=true`, otherwise 404): the provider and model of each AI job, read from `.env` (keys are never shown, only whether one is set) |
 | `POST /debug/retrieve` | Testing only (`DEBUG_ROUTES=true`, otherwise 404): raw search results for a question |
 | `POST /debug/answer` | Testing only (`DEBUG_ROUTES=true`, otherwise 404): the full answer including quotes and the fallback reason; never uses saved answers |
 
@@ -267,11 +268,14 @@ The model can only choose IDs from this list; anything else is ignored. Making t
 See [`.env.example`](../.env.example).
 
 - **Required:** `GROQ_API_KEY`, `GROQ_MODEL`.
-- **Optional:** `RAG_MIN_SCORE`, `CHAT_REASONING_EFFORT` (or the older `GROQ_REASONING_EFFORT`), `SUPPORT_EMAIL`, `SUPPORT_PHONE`.
-- **Provider switch:**
-  - `CHAT_PROVIDER`, `CHAT_API_KEY`, `CHAT_MODEL` and `CHAT_BASE_URL` set the answers' provider.
+- **Optional:** `RAG_MIN_SCORE`, `SUPPORT_EMAIL`, `SUPPORT_PHONE`.
+- **AI models (M4), one set of lines per job, no code change needed** (full guide: [`SWITCHING_MODELS.md`](SWITCHING_MODELS.md)):
+  - `CHAT_PROVIDER`, `CHAT_API_KEY`, `CHAT_MODEL` and `CHAT_BASE_URL` set the answers' model. Missing lines fall back to `GROQ_API_KEY` and `GROQ_MODEL`.
+  - `REWRITE_PROVIDER`, `REWRITE_API_KEY`, `REWRITE_MODEL` and `REWRITE_BASE_URL` set the rewrite's model. Missing lines fall back to the `CHAT_` ones; on Groq the default model is `openai/gpt-oss-20b`; `REWRITE_MODEL=same` uses the answers model.
   - `STT_PROVIDER`, `STT_API_KEY`, `STT_MODEL` and `STT_BASE_URL` set speech-to-text.
-  - Each provider is `groq` or `openai_compatible` (which needs a base URL). Missing lines fall back to the `GROQ_` ones.
+  - Each provider is `groq` or `openai_compatible` (which needs a base URL).
+  - Fine-tuning: `CHAT_TEMPERATURE`, `CHAT_REASONING_EFFORT` (or the older `GROQ_REASONING_EFFORT`), `CHAT_OUTPUT_FORMAT`, the same with `REWRITE_`, and `STT_RESPONSE_FORMAT`. If a model rejects one of these (HTTP 400 naming it), the bot leaves it out for that model, retries and logs one line.
+  - The backend log shows one `AI models in use:` line after every start.
 - **Voice tuning:** the `VOICE_*` lines in `.env.example`.
 - **M3:** `ADMIN_KEY`, `DEBUG_ROUTES`, the per-user limits `USER_MIN_GAP_SECONDS`, `USER_QUESTIONS_PER_MINUTE`, `USER_RECORDINGS_PER_MINUTE`, `USER_QUESTIONS_PER_DAY`, `USER_RECORDINGS_PER_DAY`, and `REDIS_URL` / `REDIS_KEY_PREFIX` to use another Redis.
 - **Set in `docker-compose.yml`:** `QDRANT_URL`, `API_URL`, `KARMAVERSE_WEB_URL` and the default `REDIS_URL` (the bot's own Redis).
@@ -287,7 +291,7 @@ Main limits in the code:
 | Saved answers | 24 hours | `saved_answers.py` |
 | PDF pieces given to the model | 5 | `MAX_SOURCE_PASSAGES` |
 | Buttons per answer | 3 | `MAX_NAVIGATION_ACTIONS` |
-| Groq request | 60 s timeout, 3 automatic retries | `call_structured` |
+| AI request (answers, rewrite) | 60 s timeout, 3 automatic retries (rewrite model: 1, then the main model) | `call_structured` |
 | Voice recording | 1-30 s (31 s with margin), 2 MB, WAV / WebM / OGG / M4A | `voice_service.py`, `frontend/app.py` |
 | Speech-to-text request | 30 s timeout, 2 automatic retries | `call_speech_to_text` |
 | Heard words | 500 characters | `MAX_TRANSCRIPT_CHARS` |

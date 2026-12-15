@@ -3,6 +3,7 @@
 Run it against the running backend (Docker must be up), one group at a time:
 
     docker compose exec backend python tests/check_vague_questions.py --list
+    docker compose exec backend python tests/check_vague_questions.py --models
     docker compose exec backend python tests/check_vague_questions.py --group money
 
 Why groups (decided 10 Dec 2026): with openai/gpt-oss-120b one question uses
@@ -263,6 +264,58 @@ def ask(case, document_id):
                     "navigation": [], "reason": None}
 
 
+def models_summary():
+    """One line per AI job from /debug/models (keys are never shown)."""
+    report = call("GET", "/debug/models")
+    lines = []
+
+    for job in ("answers", "rewrite", "voice"):
+        part = report.get(job)
+        if isinstance(part, str):
+            lines.append(f"  {job:8} {part}")
+        elif "problem" in part:
+            lines.append(f"  {job:8} PROBLEM: {part['problem']}")
+        else:
+            extra = ""
+            if part.get("address") != "groq default":
+                extra += f" at {part['address']}"
+            if not part.get("key_set"):
+                extra += "  (NO KEY SET)"
+            if part.get("adjusted"):
+                extra += f"  (adjusted: {', '.join(part['adjusted'])})"
+            lines.append(f"  {job:8} {part['provider']} {part['model']}{extra}")
+
+    return "\n".join(lines)
+
+
+def check_models(document_id):
+    """After switching a model in .env: show which models are in use and
+    ask one follow-up question (uses the rewrite and the answer model)."""
+    print("AI models in use (from .env):")
+    print(models_summary())
+
+    case = {"q": "how do i check it?",
+            "history": [("user", "what is a KarmaCoin wallet?"),
+                        ("assistant", "Your KarmaCoin wallet holds the "
+                                      "coins you earn.")]}
+    print(f"\nOne test question (a follow-up): {case['q']!r}")
+    result = ask(case, document_id)
+    numbers = result.get("metrics") or {}
+    print(f"  status:  {result.get('status')}"
+          + (f"  reason={result.get('reason')}" if result.get("reason") else ""))
+    print(f"  answer:  {(result.get('answer') or '')[:300]}")
+
+    for name in ("rewrite", "answer"):
+        if name + "_seconds" in numbers:
+            print(f"  {name:8} {numbers[name + '_seconds']}s on "
+                  f"{numbers.get(name + '_model', '?')}")
+
+    print("\nIf both lines show the models you set, the switch worked. "
+          "Before using a new model for real, run all six groups.")
+    print("The voice model is checked by recording one question in the "
+          "chat screen.")
+
+
 def has(answer_text, wanted):
     """True if any of the "a|b" alternatives is in the answer."""
     return any(part.lower() in answer_text for part in wanted.split("|"))
@@ -276,11 +329,14 @@ def main():
                         help="the group to run")
     parser.add_argument("--list", action="store_true",
                         help="show the groups and stop")
+    parser.add_argument("--models", action="store_true",
+                        help="show which AI models are in use and ask one "
+                             "test question (after switching a model)")
     parser.add_argument("--pause", type=int, default=PAUSE_SECONDS,
                         help=f"seconds between questions (default {PAUSE_SECONDS})")
     args = parser.parse_args()
 
-    if args.list or not args.group:
+    if args.list or not (args.group or args.models):
         print("Groups (run one at a time with --group NAME):\n")
         for name, about in GROUPS.items():
             count = sum(case["group"] == name for case in CASES)
@@ -291,8 +347,6 @@ def main():
                   "tests/check_vague_questions.py --group money")
         return
 
-    cases = [case for case in CASES if case["group"] == args.group]
-
     try:
         document_id = call("GET", "/documents/active")["active_document_id"]
     except Exception as error:
@@ -301,10 +355,20 @@ def main():
     if not document_id:
         sys.exit("No active PDF. Upload and activate one first.")
 
+    if args.models:
+        check_models(document_id)
+        return
+
+    cases = [case for case in CASES if case["group"] == args.group]
+
     paid = sum(not case.get("free") for case in cases)
     print(f"Group {args.group}: {len(cases)} questions, "
-          f"about {paid * 7000:,} tokens, about "
+          f"about {paid * 4600:,} tokens, about "
           f"{max(paid - 1, 0) * args.pause // 60 + 1} min.")
+    try:
+        print("Models:\n" + models_summary())
+    except Exception:
+        pass
 
     passed = 0
     # M4 step 2: every answer with its time and tokens is saved to
@@ -363,6 +427,8 @@ def main():
         if numbers:
             stages = " / ".join(
                 f"{name} {numbers[name + '_seconds']}s"
+                + (f" on {numbers[name + '_model']}"
+                   if name + "_model" in numbers else "")
                 for name in ("rewrite", "search", "answer")
                 if name + "_seconds" in numbers
             )
