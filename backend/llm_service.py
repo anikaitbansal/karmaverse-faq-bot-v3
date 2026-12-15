@@ -30,6 +30,10 @@ Tuning for voice:
     STT_RESPONSE_FORMAT      verbose_json (default) or json
 If a key or model is not set, the old GROQ_API_KEY / GROQ_MODEL are used.
 
+Queue (M4 step 4): every call first waits for its model's turn within the
+per-minute limits (backend/ai_queue.py); AIBusyError if the wait would be
+too long.
+
 Self-adjusting: if a model rejects one of the optional settings above
 (HTTP 400 naming it), the bot leaves that setting out for that model from
 then on, logs it once, and retries. So a new model usually works with only
@@ -47,7 +51,8 @@ import groq
 import openai
 from pydantic import BaseModel, ValidationError
 
-from backend.metrics import record_ai_call
+from backend import ai_queue
+from backend.metrics import queue_seconds, record_ai_call, stage
 
 
 logger = logging.getLogger(__name__)
@@ -80,6 +85,20 @@ class GenerationUnavailableError(Exception):
 
 class InvalidGeneratedAnswerError(Exception):
     """The AI service answered, but not in the expected format."""
+
+
+BUSY_MESSAGE = (
+    "The KarmaVerse assistant is very busy right now. Please try again in "
+    "a minute."
+)
+
+
+class AIBusyError(GenerationUnavailableError):
+    """Too many people are asking at once: the wait for the AI would be
+    longer than QUEUE_MAX_WAIT_SECONDS (M4 step 4, backend/ai_queue.py)."""
+
+    def __init__(self):
+        super().__init__(BUSY_MESSAGE)
 
 
 # --- Settings ----------------------------------------------------------------
@@ -255,6 +274,17 @@ def describe_models() -> dict:
             info["adjusted"] = learned
         return info
 
+    def queue(settings: dict) -> dict:
+        limits = ai_queue.limits_for(settings, role_option)
+        return {
+            "per_minute_limit": (
+                ", ".join(
+                    f"{int(value):,} {kind}"
+                    for kind, value in limits.items() if value
+                ) or "no queue"
+            ),
+        }
+
     def tuning(role: str) -> dict:
         return {
             "temperature": role_option(role, "TEMPERATURE") or "0",
@@ -263,17 +293,18 @@ def describe_models() -> dict:
             "output_format": role_option(role, "OUTPUT_FORMAT") or "json_schema",
         }
 
-    report = {}
+    report = {"longest_queue_wait_seconds": ai_queue.max_wait_seconds()}
 
     try:
-        report["answers"] = {**public(provider_settings("chat")), **tuning("chat")}
+        chat = provider_settings("chat")
+        report["answers"] = {**public(chat), **tuning("chat"), **queue(chat)}
     except GenerationUnavailableError as error:
         report["answers"] = {"problem": str(error)}
 
     try:
         rewrite = rewrite_settings()
         report["rewrite"] = (
-            {**public(rewrite), **tuning("rewrite"),
+            {**public(rewrite), **tuning("rewrite"), **queue(rewrite),
              "if_it_fails": "the answers model does the rewrite"}
             if rewrite else "same as answers"
         )
@@ -284,8 +315,10 @@ def describe_models() -> dict:
         }
 
     try:
+        stt = provider_settings("stt")
         report["voice"] = {
-            **public(provider_settings("stt")),
+            **public(stt),
+            **queue(stt),
             "response_format": role_option("stt", "RESPONSE_FORMAT")
             or "verbose_json",
         }
@@ -475,8 +508,100 @@ def call_structured(
         settings = provider_settings("chat")
 
     model_name = settings["model"]
-    completion = None
+
+    # M4 step 4: wait for this model's turn (backend/ai_queue.py). The
+    # longest wait counts for the whole question, both AI calls together.
+    limits = ai_queue.limits_for(settings, role_option)
+    booked = ai_queue.estimate_tokens(
+        system_prompt, json.dumps(payload, ensure_ascii=False)
+    )
+    used = 0
+
+    try:
+        with stage("queue"):
+            ai_queue.wait_for_turn(
+                settings,
+                limits,
+                booked,
+                max(ai_queue.max_wait_seconds() - queue_seconds(), 0.0),
+            )
+    except ai_queue.QueueFull:
+        logger.warning(
+            "AI queue full for %s (%s): user told to try again in a minute",
+            model_name,
+            schema_name,
+        )
+        raise AIBusyError() from None
+
     started = time.perf_counter()
+
+    try:
+        completion = _create_with_retries(
+            settings, system_prompt, payload, response_model, schema_name,
+            max_retries,
+        )
+        used = _counted_tokens(getattr(completion, "usage", None))
+    finally:
+        # Give back (or add) the difference between the estimate and the
+        # tokens the provider really counted; nothing if the call failed.
+        ai_queue.settle(settings, limits, booked, used)
+
+    # M4 step 2: time and tokens of this call (backend/metrics.py).
+    record_ai_call(
+        schema_name,
+        time.perf_counter() - started,
+        getattr(completion, "usage", None),
+        model_name,
+    )
+
+    if not completion.choices:
+        raise InvalidGeneratedAnswerError(
+            "The model returned no response choices."
+        )
+
+    choice = completion.choices[0]
+
+    if choice.finish_reason != "stop":
+        raise InvalidGeneratedAnswerError(
+            "The model response was incomplete."
+        )
+
+    try:
+        return response_model.model_validate_json(
+            _json_text(choice.message.content or "")
+        )
+
+    except ValidationError:
+        raise InvalidGeneratedAnswerError(
+            "The model returned an invalid response structure."
+        ) from None
+
+
+def _counted_tokens(usage) -> int:
+    """Tokens the provider counts against its per-minute limit: everything
+    sent and received, minus what it had cached (as on Groq)."""
+    if usage is None:
+        return 0
+
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", None) if details else None
+
+    return max(
+        int(getattr(usage, "prompt_tokens", 0) or 0) - int(cached or 0), 0
+    ) + int(getattr(usage, "completion_tokens", 0) or 0)
+
+
+def _create_with_retries(
+    settings: dict,
+    system_prompt: str,
+    payload: dict,
+    response_model: type[BaseModel],
+    schema_name: str,
+    max_retries: int,
+):
+    """The call itself, with the retries described below."""
+    model_name = settings["model"]
+    completion = None
     format_retried = False
 
     # A reply that breaks the JSON schema (HTTP 400 json_validate_failed)
@@ -544,32 +669,4 @@ def call_structured(
             "The chat request kept failing; see the log lines above."
         )
 
-    # M4 step 2: time and tokens of this call (backend/metrics.py).
-    record_ai_call(
-        schema_name,
-        time.perf_counter() - started,
-        getattr(completion, "usage", None),
-        model_name,
-    )
-
-    if not completion.choices:
-        raise InvalidGeneratedAnswerError(
-            "The model returned no response choices."
-        )
-
-    choice = completion.choices[0]
-
-    if choice.finish_reason != "stop":
-        raise InvalidGeneratedAnswerError(
-            "The model response was incomplete."
-        )
-
-    try:
-        return response_model.model_validate_json(
-            _json_text(choice.message.content or "")
-        )
-
-    except ValidationError:
-        raise InvalidGeneratedAnswerError(
-            "The model returned an invalid response structure."
-        ) from None
+    return completion

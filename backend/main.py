@@ -37,7 +37,7 @@ from backend.rag_service import (
     answer_from_active_pdf,
 )
 from backend.retrieval_service import retrieve_chunks
-from backend.llm_service import describe_models, models_line
+from backend.llm_service import AIBusyError, describe_models, models_line
 from backend.saved_answers import clear_saved_answers, saved_answer_stats
 from backend.schemas import (
     ChatRequest,
@@ -404,6 +404,18 @@ def run_rag_answer(
         )
         result["speech"] = speech_text(result["answer"])
         return result
+
+    except AIBusyError as error:
+        # M4 step 4: too many people at once. A fixed code and message the
+        # website and apps can rely on, like the per-user limits.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ai_busy",
+                "message": str(error),
+                "speech": str(error),
+            },
+        ) from None
 
     except GenerationUnavailableError as error:
         raise HTTPException(

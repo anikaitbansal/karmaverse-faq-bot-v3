@@ -204,6 +204,14 @@ docker compose exec backend python tests/check_vague_questions.py --models
 
 Each group run also prints the models at the top, and every answer's `time:` line shows which model did the rewrite and the answer.
 
+To check the AI queue (M4 step 4) without using any AI quota (the AI is faked; the queue and Redis are real):
+
+```bash
+docker compose exec backend python tests/check_queue.py
+```
+
+With Groq's free limits, 10 people asking at once should give: 2-3 answered at once, one or two answered after waiting their turn (up to 30 s), and the rest told "very busy, please try again in a minute" straight away.
+
 The script uses the testing routes, which need `DEBUG_ROUTES=true` in `.env` (then `docker compose up -d --force-recreate backend`). Without it the script stops with a message saying so. The script always asks the AI: it never gets a saved answer.
 
 Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so every question at once would use more than a day's quota. A group uses at most about 70,000 tokens and takes about 10 minutes, because the script waits 60 seconds between questions (Groq's per-minute limit). **Run at most two groups a day**, and do manual testing with what's left. Small talk uses no quota and isn't waited for.

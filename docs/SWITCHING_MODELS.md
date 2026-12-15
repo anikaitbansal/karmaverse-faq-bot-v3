@@ -74,6 +74,10 @@ Newer OpenAI voice models (for example `gpt-4o-mini-transcribe`) don't give Whis
 - For production use, a small code addition for Claude's own format is needed (not built yet), followed by all six test groups.
 - Claude has no speech-to-text, so voice would stay on Groq or move elsewhere.
 
+## Per-minute limits (the AI queue)
+
+Each model has a queue that keeps it within the provider's per-minute limits (M4 step 4). After switching to a paid plan or another provider, set that plan's numbers: `CHAT_REQUESTS_PER_MINUTE` and `CHAT_TOKENS_PER_MINUTE`, the same with `REWRITE_`, and `STT_REQUESTS_PER_MINUTE`. Groq models default to Groq's free limits (10 requests and 8,000 tokens a minute). Other providers have no queue until numbers are set. The `--models` check shows the limits in use.
+
 ## Fine-tuning lines (usually not needed)
 
 | Line | Default | Meaning |

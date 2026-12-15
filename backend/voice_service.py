@@ -46,6 +46,7 @@ import av
 import numpy as np
 import webrtcvad
 
+from backend import ai_queue
 from backend.llm_service import (
     API_ERRORS,
     STATUS_ERRORS,
@@ -440,6 +441,17 @@ def call_speech_to_text(wav_16k: bytes) -> dict:
     except GenerationUnavailableError as error:
         logger.error("Speech-to-text settings problem: %s", error)
         raise VoiceError("voice_busy", "settings") from None
+
+    # M4 step 4: wait for the voice model's turn (backend/ai_queue.py).
+    try:
+        ai_queue.wait_for_turn(
+            settings,
+            ai_queue.limits_for(settings, role_option),
+            0,
+            ai_queue.max_wait_seconds(),
+        )
+    except ai_queue.QueueFull:
+        raise VoiceError("voice_busy", "queue full") from None
 
     client = make_client(
         settings,

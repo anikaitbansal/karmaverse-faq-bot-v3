@@ -283,7 +283,13 @@ def models_summary():
                 extra += "  (NO KEY SET)"
             if part.get("adjusted"):
                 extra += f"  (adjusted: {', '.join(part['adjusted'])})"
+            if part.get("per_minute_limit"):
+                extra += f"  [queue: {part['per_minute_limit']} a minute]"
             lines.append(f"  {job:8} {part['provider']} {part['model']}{extra}")
+
+    if "longest_queue_wait_seconds" in report:
+        lines.append(f"  longest wait in the queue: "
+                     f"{report['longest_queue_wait_seconds']:g} s")
 
     return "\n".join(lines)
 
@@ -429,8 +435,9 @@ def main():
                 f"{name} {numbers[name + '_seconds']}s"
                 + (f" on {numbers[name + '_model']}"
                    if name + "_model" in numbers else "")
-                for name in ("rewrite", "search", "answer")
+                for name in ("queue", "rewrite", "search", "answer")
                 if name + "_seconds" in numbers
+                and (name != "queue" or numbers[name + "_seconds"])
             )
             print(f"      time:    {numbers.get('total_seconds')}s"
                   + (f" ({stages})" if stages else "")

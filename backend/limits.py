@@ -25,6 +25,8 @@ Storage:
     the bot's share of a shared Redis stays small. If Redis can't be
     reached, the bot keeps working with counters in its own memory (reset
     on restart, one copy only) and tries Redis again after 30 seconds.
+    The AI queue's per-model buckets (M4 step 4, backend/ai_queue.py) are
+    kept here too (reserve, shift).
 """
 
 import hashlib
@@ -200,6 +202,37 @@ class MemoryStore:
             self._values[key] = (value, end)
             return value
 
+    def reserve(self, keys: list, costs: list, max_wait: float) -> float:
+        """Book a place in line in every bucket (see backend/ai_queue.py).
+        Returns the seconds to wait, or -1 (nothing booked) if that would
+        be longer than max_wait."""
+        now = time.time()
+
+        with self._lock:
+            wait = 0.0
+            ends = []
+
+            for key, (cost, window) in zip(keys, costs):
+                item = self._alive(key, now)
+                end = max(float(item[0]) if item else now, now) + cost
+                ends.append(end)
+                wait = max(wait, end - window - now)
+
+            if wait > max_wait:
+                return -1.0
+
+            for key, end in zip(keys, ends):
+                self._values[key] = (end, end + 120)
+
+            return wait
+
+    def shift(self, key: str, seconds: float) -> None:
+        """Move a bucket's booking line by `seconds` (a refund if < 0)."""
+        with self._lock:
+            item = self._alive(key, time.time())
+            if item is not None:
+                self._values[key] = (float(item[0]) + seconds, item[1])
+
     def count_recent(self, key: str, window: float, add: bool) -> int:
         """How many events in the last `window` seconds (plus this one if
         add is True)."""
@@ -214,6 +247,34 @@ class MemoryStore:
             return len(events)
 
 
+# The same booking as MemoryStore.reserve, done inside Redis in one step so
+# every copy of the bot sees one line. Redis's own clock is used, so copies
+# on machines with different clocks still agree. Each key holds the time
+# when that bucket's booked work is all paid back.
+RESERVE_SCRIPT = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+local max_wait = tonumber(ARGV[1])
+local wait = 0
+local ends = {}
+for i, key in ipairs(KEYS) do
+  local cost = tonumber(ARGV[2 * i])
+  local window = tonumber(ARGV[2 * i + 1])
+  local stored = tonumber(redis.call('GET', key) or '0')
+  local start = math.max(stored, now)
+  ends[i] = start + cost
+  wait = math.max(wait, ends[i] - window - now)
+end
+if wait > max_wait then
+  return '-1'
+end
+for i, key in ipairs(KEYS) do
+  redis.call('SET', key, tostring(ends[i]), 'EX', math.ceil(ends[i] - now) + 120)
+end
+return tostring(wait)
+"""
+
+
 class RedisStore:
     def __init__(self, url: str):
         self.client = redis.Redis.from_url(
@@ -222,6 +283,18 @@ class RedisStore:
             socket_connect_timeout=0.5,
             decode_responses=True,
         )
+        self._reserve = self.client.register_script(RESERVE_SCRIPT)
+
+    def reserve(self, keys: list, costs: list, max_wait: float) -> float:
+        args = [max_wait]
+        for cost, window in costs:
+            args += [cost, window]
+        return float(self._reserve(keys=keys, args=args))
+
+    def shift(self, key: str, seconds: float) -> None:
+        # Only an existing bucket is moved (a missing one is already empty).
+        if self.client.exists(key):
+            self.client.incrbyfloat(key, seconds)
 
     def lock(self, key: str, seconds: float) -> bool:
         return bool(self.client.set(key, "1", nx=True, ex=max(int(seconds), 1)))
@@ -273,10 +346,12 @@ class Store:
             )
 
     def _call(self, name: str, *args):
-        full_args = (KEY_PREFIX + args[0],) + args[1:] if args else args
-
         if name == "delete":
             full_args = tuple(KEY_PREFIX + key for key in args)
+        elif name == "reserve":
+            full_args = ([KEY_PREFIX + key for key in args[0]],) + args[1:]
+        else:
+            full_args = (KEY_PREFIX + args[0],) + args[1:] if args else args
 
         if self.redis is not None and time.monotonic() >= self._down_until:
             try:
@@ -308,6 +383,12 @@ class Store:
 
     def count_recent(self, key, window, add):
         return self._call("count_recent", key, window, add)
+
+    def reserve(self, keys, costs, max_wait):
+        return self._call("reserve", keys, costs, max_wait)
+
+    def shift(self, key, seconds):
+        return self._call("shift", key, seconds)
 
     def status(self) -> str:
         if self.redis is None:

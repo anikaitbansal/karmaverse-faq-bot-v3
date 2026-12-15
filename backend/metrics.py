@@ -10,6 +10,8 @@ One log line per question, for example:
 
 - rewrite / answer: time spent waiting for each AI call (summed when the
   answer needed a retry);
+- queue: time spent waiting for a turn with the AI provider when many
+  people ask at once (M4 step 4, backend/ai_queue.py); 0 normally;
 - search: finding the PDF passages;
 - other: everything else (checks, buttons, saved answers);
 - tokens are "in/cached/out": sent to the AI, the part Groq already had
@@ -58,6 +60,12 @@ class QuestionMetrics:
 def start() -> tuple[QuestionMetrics, contextvars.Token]:
     metrics = QuestionMetrics()
     return metrics, _current.set(metrics)
+
+
+def queue_seconds() -> float:
+    """Seconds this question has waited in the AI queue so far (M4 step 4)."""
+    metrics = _current.get()
+    return metrics.seconds.get("queue", 0.0) if metrics else 0.0
 
 
 def stop(token: contextvars.Token) -> None:

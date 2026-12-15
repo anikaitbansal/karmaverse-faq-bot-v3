@@ -56,6 +56,13 @@ Saved state:
   - 100 a day, India time (`daily_limit`, 429).
 
   Voice recordings count separately with the same numbers. All numbers can be set in `.env`. `finish_question` frees the user when the answer is sent or fails.
+- **The AI queue** (M4 step 4, `backend/ai_queue.py`): before each AI call (rewrite, answer, speech-to-text) the bot books the call's place with that model's per-minute allowance, in Redis so every copy shares one line.
+  - Each model has a requests bucket and a tokens bucket that refill evenly over a minute. Defaults are Groq's free limits, 10 requests and 8,000 tokens a minute per model.
+  - With room, the call goes out at once. Otherwise it waits its turn, first come first served.
+  - If the wait would be longer than `QUEUE_MAX_WAIT_SECONDS` (30 s, counted for the whole question), nothing is booked. The user gets HTTP 503 `ai_busy`, "The KarmaVerse assistant is very busy right now. Please try again in a minute.", or `voice_busy` for a recording.
+  - Tokens are booked as an estimate (prompt length plus 400 for the reply) and corrected after the call with what the provider counted. Cached tokens don't count, as on Groq.
+  - If the small rewrite model's line is full, the main model does the rewrite.
+  - The wait shows as `queue=…s` in the question metrics line.
 
 ### In the backend (`backend/rag_service.py`, `answer_from_active_pdf`)
 
@@ -103,6 +110,7 @@ The frontend checks the PDF didn't change while answering, shows the answer bubb
 | Situation | What the user sees |
 |---|---|
 | No good match, unverifiable answer, or model said "fallback" | "Sorry, I couldn't find an answer…" with the support email and phone (normal reply, status `fallback`) |
+| Too many people at once: the AI queue's wait would be over 30 s (M4) | HTTP 503 with `{"detail": {"code": "ai_busy", "message", "speech"}}`; the frontend shows "The KarmaVerse assistant is very busy right now. Please try again in a minute." |
 | Groq unreachable, rate-limited or out of quota after 3 retries | Backend returns HTTP 503; frontend shows "busy right now…" with the support contact |
 | Backend not running | Frontend shows "I can't reach the KarmaVerse assistant…" with the support contact |
 | Question too long or empty, or earlier chat over 12,000 characters | HTTP 422; frontend asks for 1-500 characters |
@@ -276,6 +284,7 @@ See [`.env.example`](../.env.example).
   - Each provider is `groq` or `openai_compatible` (which needs a base URL).
   - Fine-tuning: `CHAT_TEMPERATURE`, `CHAT_REASONING_EFFORT` (or the older `GROQ_REASONING_EFFORT`), `CHAT_OUTPUT_FORMAT`, the same with `REWRITE_`, and `STT_RESPONSE_FORMAT`. If a model rejects one of these (HTTP 400 naming it), the bot leaves it out for that model, retries and logs one line.
   - The backend log shows one `AI models in use:` line after every start.
+- **AI queue (M4 step 4):** `CHAT_REQUESTS_PER_MINUTE`, `CHAT_TOKENS_PER_MINUTE`, the same with `REWRITE_` (default: as `CHAT_`), `STT_REQUESTS_PER_MINUTE`, and `QUEUE_MAX_WAIT_SECONDS` (30). Defaults are Groq's free limits for Groq models, and no queue for other providers until numbers are set; `0` or `off` switches a bucket off.
 - **Voice tuning:** the `VOICE_*` lines in `.env.example`.
 - **M3:** `ADMIN_KEY`, `DEBUG_ROUTES`, the per-user limits `USER_MIN_GAP_SECONDS`, `USER_QUESTIONS_PER_MINUTE`, `USER_RECORDINGS_PER_MINUTE`, `USER_QUESTIONS_PER_DAY`, `USER_RECORDINGS_PER_DAY`, and `REDIS_URL` / `REDIS_KEY_PREFIX` to use another Redis.
 - **Set in `docker-compose.yml`:** `QDRANT_URL`, `API_URL`, `KARMAVERSE_WEB_URL` and the default `REDIS_URL` (the bot's own Redis).
@@ -311,6 +320,6 @@ Python 3.12, FastAPI + Uvicorn, Streamlit 1.68.0, Groq Python SDK and OpenAI Pyt
 - Done in M3: the admin key, the debug switch, per-user limits, the size limits, shared counters in Redis and saved answers.
 - At integration: `identify_user` switches from the anonymous ID to the user ID from the verified login token (the verification method is a team question), and the bot moves to the team's Redis with their OK.
 - An app key, HTTPS, and the website's address allowed (CORS) before the website or apps call the API directly (voice safeguard 10).
-- Fewer tokens per question (shorter prompts, fewer passages): one question uses about 7,000 of Groq's free 8,000 tokens per minute (M4).
+- Fewer tokens per question: done in M4 step 3 (about 4,500 tokens, the answer model's share about 2,800). A paid plan raises the per-minute limits; set the new numbers in the `_REQUESTS_PER_MINUTE` and `_TOKENS_PER_MINUTE` lines (M4 step 4).
 - A production Docker setup (no auto-reload, no mounted source code) and pinned package versions.
 - Decide whether user questions should appear in the logs (privacy).
