@@ -334,7 +334,10 @@ Answering:
   needed. You only give your phone number when you sign up." Never reply
   with only "Yes" or "No" plus the question repeated back. "No, X is not
   required" on its own is incomplete when the same passages say what is
-  asked for instead (details, documents or steps): include those.
+  asked for instead (details, documents or steps): include those. This
+  holds even when that applies to only one part of what was asked about
+  (for example only to cashing out, or only to signing up): include it
+  and say which part it applies to.
 - Give everything the passages say that answers the question, not a
   summary of it. Copy EVERY item of a list (tiers, levels, rates, prices,
   steps, options, required details), each on its own line starting with
@@ -878,6 +881,36 @@ def add_pickup_button_for_rates(
     }
 
     return [button] + navigation[: MAX_NAVIGATION_ACTIONS - 1]
+
+
+# An answer that gives a coin's rupee value ("10 coins = ₹1", "1 pickup coin
+# = ₹0.10") always gets the Wallet button, whatever words it used (M4, 16 Dec
+# 2026): the model sometimes picked no button and didn't name the Wallet.
+COIN_VALUE_IN_ANSWER = re.compile(r"\b(?:karma\s*)?coins?\s*=\s*₹", re.IGNORECASE)
+
+
+def add_wallet_button_for_coin_values(
+    navigation: list[dict],
+    answer: str,
+    routes: dict,
+) -> list[dict]:
+    route_id = "wallet"
+
+    if (
+        not COIN_VALUE_IN_ANSWER.search(answer)
+        or route_id not in routes
+        or any(item["route_id"] == route_id for item in navigation)
+    ):
+        return navigation
+
+    route = routes[route_id]
+    button = {
+        "route_id": route_id,
+        "label": route["label"],
+        "url": route["url"],
+    }
+
+    return navigation[: MAX_NAVIGATION_ACTIONS - 1] + [button]
 
 
 # Rate lists in the PDF say "per kg" once, at the start ("Textile pickup
@@ -1607,6 +1640,7 @@ def _answer_from_active_pdf(
         question=f"{question} {standalone_question}",
     )
     navigation = add_pickup_button_for_rates(navigation, answer, routes)
+    navigation = add_wallet_button_for_coin_values(navigation, answer, routes)
 
     logger.warning(
         "Navigation diagnostic: model_routes=%r; "
