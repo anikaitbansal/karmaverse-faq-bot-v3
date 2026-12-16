@@ -212,6 +212,21 @@ docker compose exec backend python tests/check_queue.py
 
 With Groq's free limits, 10 people asking at once should give: 2-3 answered at once, one or two answered after waiting their turn (up to 30 s), and the rest told "very busy, please try again in a minute" straight away.
 
+### Load test and bad recordings (M4 step 5, no quota used)
+
+These run against a second, test-only backend on port 8001 whose AI and speech to text are pretend (`backend/fake_ai.py`). It keeps its data under its own Redis keys, so the normal backend is not affected. Everything else is real: limits, Redis, PDF search, answer checks and the web server.
+
+```bash
+docker compose --profile loadtest up -d loadtest-backend
+docker compose exec backend python tests/load_test.py
+docker compose exec backend python tests/check_voice_recordings.py
+docker compose --profile loadtest stop loadtest-backend
+```
+
+- **`load_test.py`** sends real FAQ questions through `/chat` as different test users: 10, 25, 50 and 100 people at the same moment. For each round it shows how many were answered, refused or failed, the typical, 95% and slowest wait, and answers per minute. Every question is new, so no saved answer is reused (the worst case). The pretend AI takes 0.8-1.6 s per call, so about 2.4 s is the fastest possible answer. Results are saved in `tests/results/load_<date-time>.json`.
+- **`check_voice_recordings.py`** sends ten made-up recordings: not audio, a broken WAV, too short, silence, very quiet hiss, low hum, too long, too big, a steady beep and loud hiss. The first eight must be refused with the right code before speech to text. The beep and loud hiss get past the speech detector (also at `VOICE_VAD_LEVEL=3`), so with real Whisper each would cost one voice request.
+- The pretend AI only works while `DEBUG_ROUTES=true`, and both scripts refuse to run against a backend whose AI is real.
+
 The script uses the testing routes, which need `DEBUG_ROUTES=true` in `.env` (then `docker compose up -d --force-recreate backend`). Without it the script stops with a message saying so. The script always asks the AI: it never gets a saved answer.
 
 Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so every question at once would use more than a day's quota. A group uses at most about 70,000 tokens and takes about 10 minutes, because the script waits 60 seconds between questions (Groq's per-minute limit). **Run at most two groups a day**, and do manual testing with what's left. Small talk uses no quota and isn't waited for.

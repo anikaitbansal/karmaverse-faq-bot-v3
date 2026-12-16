@@ -281,7 +281,7 @@ See [`.env.example`](../.env.example).
   - `CHAT_PROVIDER`, `CHAT_API_KEY`, `CHAT_MODEL` and `CHAT_BASE_URL` set the answers' model. Missing lines fall back to `GROQ_API_KEY` and `GROQ_MODEL`.
   - `REWRITE_PROVIDER`, `REWRITE_API_KEY`, `REWRITE_MODEL` and `REWRITE_BASE_URL` set the rewrite's model. Missing lines fall back to the `CHAT_` ones; on Groq the default model is `openai/gpt-oss-20b`; `REWRITE_MODEL=same` uses the answers model.
   - `STT_PROVIDER`, `STT_API_KEY`, `STT_MODEL` and `STT_BASE_URL` set speech-to-text.
-  - Each provider is `groq` or `openai_compatible` (which needs a base URL).
+  - Each provider is `groq` or `openai_compatible` (which needs a base URL). `fake` is a pretend AI for load tests (M4 step 5, `backend/fake_ai.py`): no quota used, and it works only while `DEBUG_ROUTES=true`.
   - Fine-tuning: `CHAT_TEMPERATURE`, `CHAT_REASONING_EFFORT` (or the older `GROQ_REASONING_EFFORT`), `CHAT_OUTPUT_FORMAT`, the same with `REWRITE_`, and `STT_RESPONSE_FORMAT`. If a model rejects one of these (HTTP 400 naming it), the bot leaves it out for that model, retries and logs one line.
   - The backend log shows one `AI models in use:` line after every start.
 - **AI queue (M4 step 4):** `CHAT_REQUESTS_PER_MINUTE`, `CHAT_TOKENS_PER_MINUTE`, the same with `REWRITE_` (default: as `CHAT_`), `STT_REQUESTS_PER_MINUTE`, and `QUEUE_MAX_WAIT_SECONDS` (30). Defaults are Groq's free limits for Groq models, and no queue for other providers until numbers are set; `0` or `off` switches a bucket off.

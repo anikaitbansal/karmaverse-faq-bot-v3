@@ -34,6 +34,41 @@ services:
     depends_on:
       - backend
 
+  # M4 step 5: a second, test-only backend for load tests, on port 8001.
+  # Its AI is the pretend one (backend/fake_ai.py): no quota is used. It
+  # keeps its counters and saved answers under its own Redis keys, so the
+  # normal backend is not affected. It starts only when asked:
+  #   docker compose --profile loadtest up -d loadtest-backend
+  # and is stopped with:
+  #   docker compose --profile loadtest stop loadtest-backend
+  # No --reload, like a real server. One copy, so the test measures what
+  # one copy of the bot can handle.
+  loadtest-backend:
+    build: .
+    container_name: karmaverse-loadtest-backend
+    profiles: ["loadtest"]
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - .:/app
+      - embedding_cache:/model-cache
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_KEY_PREFIX: "faqbot-loadtest:"
+      DEBUG_ROUTES: "true"
+      CHAT_PROVIDER: fake
+      CHAT_MODEL: fake-ai
+      REWRITE_MODEL: same
+      STT_PROVIDER: fake
+      STT_MODEL: fake-ai
+    depends_on:
+      - qdrant
+      - redis
+
   qdrant:
     image: qdrant/qdrant:v1.19.2
     container_name: karmaverse-qdrant

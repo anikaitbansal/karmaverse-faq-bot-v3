@@ -17,6 +17,8 @@ Providers:
 - "openai_compatible": any service that follows the OpenAI API format
   (OpenAI, Google Gemini, OpenRouter, Claude's test address, a rented GPU
   running vLLM or Ollama, ...). Needs a base URL.
+- "fake": a pretend AI for load tests (backend/fake_ai.py, M4 step 5).
+  Uses no quota; works only while DEBUG_ROUTES=true.
 
 Settings per role (PREFIX = CHAT, REWRITE or STT):
     PREFIX_PROVIDER, PREFIX_API_KEY, PREFIX_MODEL, PREFIX_BASE_URL
@@ -52,12 +54,13 @@ import openai
 from pydantic import BaseModel, ValidationError
 
 from backend import ai_queue
+from backend.fake_ai import FakeClient
 from backend.metrics import queue_seconds, record_ai_call, stage
 
 
 logger = logging.getLogger(__name__)
 
-PROVIDERS = ("groq", "openai_compatible")
+PROVIDERS = ("groq", "openai_compatible", "fake")
 ROLE_PREFIX = {"chat": "CHAT", "rewrite": "REWRITE", "stt": "STT"}
 
 DEFAULT_CHAT_MODEL = "openai/gpt-oss-20b"
@@ -113,6 +116,18 @@ def _check(settings: dict, prefix: str, kind: str) -> dict:
         raise GenerationUnavailableError(
             f"{prefix}_PROVIDER must be one of: {', '.join(PROVIDERS)}."
         )
+
+    if settings["provider"] == "fake":
+        # The pretend AI is for load tests only, never where users are.
+        if (os.getenv("DEBUG_ROUTES") or "").strip().lower() not in (
+            "1", "true", "yes", "on",
+        ):
+            raise GenerationUnavailableError(
+                f"{prefix}_PROVIDER=fake works only with DEBUG_ROUTES=true "
+                "(load tests)."
+            )
+        return {**settings, "api_key": settings["api_key"] or "fake",
+                "model": settings["model"] or "fake-ai"}
 
     if not settings["api_key"] or not settings["model"]:
         raise GenerationUnavailableError(
@@ -230,6 +245,9 @@ def provider_label(settings: dict) -> str:
     """Name used in log lines: "Groq" for Groq, else the base URL's host."""
     if settings["provider"] == "groq":
         return "Groq"
+
+    if settings["provider"] == "fake":
+        return "Fake AI"
 
     return f"Provider ({settings['base_url']})"
 
@@ -356,6 +374,9 @@ def make_client(settings: dict, timeout: float, max_retries: int = 3):
         "timeout": timeout,
         "max_retries": max_retries,
     }
+
+    if settings["provider"] == "fake":
+        return FakeClient()
 
     if settings["base_url"]:
         options["base_url"] = settings["base_url"]
