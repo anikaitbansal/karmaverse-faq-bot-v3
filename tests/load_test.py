@@ -173,8 +173,10 @@ def main():
                               if args.allow_saved else
                               "all new (no saved answers reused).") + "\n")
 
-    # One warm-up question, so loading the search model isn't counted.
-    post(args.url, "/chat", {"message": "what is karmaverse (warm-up)",
+    # One warm-up question, so loading the search model isn't counted. It
+    # is unique, so it really uses the search (a saved answer would not).
+    post(args.url, "/chat", {"message": "what is karmaverse (warm-up "
+                                        f"{uuid.uuid4().hex[:6]})",
                              "history": [],
                              "user_id": f"loadtest-warmup-{uuid.uuid4().hex[:8]}"},
          args.timeout)

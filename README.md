@@ -205,6 +205,7 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | `.streamlit/config.toml` | Chat screen theme settings |
 | `docker-compose.yml`, `Dockerfile`, `requirements.txt` | How Docker builds and runs the four parts |
 | `.env.example` | Template for your `.env` settings file |
-| `docs/` | Testing guide, architecture notes, how to switch AI models, and the voice integration guide for the website and app teams |
+| `docs/` | Testing guide, architecture notes, how to switch AI models, the checklist for running on a server (`PRODUCTION.md`), and the voice integration guide for the website and app teams |
+| `docker-compose.prod.yml` | The setup for a real server (no chat screen, no test routes, restarts by itself); see `docs/PRODUCTION.md` |
 
 The bot runs as four Docker containers: **frontend** (chat screen, port 8501), **backend** (API, port 8000), **qdrant** (the database that stores the searchable PDF, port 6333) and **redis** (limits and saved answers; not reachable from outside Docker, saves nothing to disk). The first three are only reachable from your own computer.

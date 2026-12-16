@@ -65,6 +65,10 @@ services:
       REWRITE_MODEL: same
       STT_PROVIDER: fake
       STT_MODEL: fake-ai
+      # How many questions it works on at once (M4 step 6). To try another
+      # number in PowerShell:  $env:WEB_THREADS=100  then start it again
+      # with --force-recreate.
+      WEB_THREADS: ${WEB_THREADS:-100}
     depends_on:
       - qdrant
       - redis

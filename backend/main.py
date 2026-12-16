@@ -1,7 +1,10 @@
 import logging
 import os
 import secrets
+from contextlib import asynccontextmanager
 from typing import Literal
+
+import anyio
 
 from fastapi import (
     Depends,
@@ -46,6 +49,7 @@ from backend.schemas import (
     VoiceErrorDetail,
 )
 from backend.vector_store import index_pdf_document
+from backend.embedding_service import load_in_background
 from backend.voice_service import (
     MAX_AUDIO_BYTES,
     VoiceError,
@@ -90,6 +94,33 @@ class PublicChatResponse(BaseModel):
     active_document_id: str | None = None
 
 
+def web_threads() -> int:
+    """How many requests the backend works on at the same time (M4 step 6).
+
+    Chat and document routes run in a pool of threads; most of a
+    question's time is spent waiting for the AI, so a bigger pool lets
+    more people be answered at once. FastAPI's own default is 40; 100 was
+    clearly faster in the 16 Dec 2026 load test (100 people at once:
+    typical 6.1 s instead of 7.5 s, slowest 7.1 s instead of 10.4 s).
+    """
+    try:
+        return max(int(os.getenv("WEB_THREADS", "100")), 1)
+    except ValueError:
+        return 100
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    anyio.to_thread.current_default_thread_limiter().total_tokens = (
+        web_threads()
+    )
+    logger.warning("Web threads: %s at the same time", web_threads())
+    # Load the search model now, in the background, instead of during the
+    # first questions (M4 step 6).
+    load_in_background()
+    yield
+
+
 app = FastAPI(
     title="KarmaVerse FAQ Chatbot API",
     description=(
@@ -97,6 +128,7 @@ app = FastAPI(
         "retrieval and document-grounded answers."
     ),
     version="1.8.0",
+    lifespan=lifespan,
 )
 
 

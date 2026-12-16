@@ -1,3 +1,4 @@
+import threading
 from functools import lru_cache
 
 from fastembed import TextEmbedding
@@ -11,9 +12,22 @@ MAX_INPUT_TOKENS = 512
 
 MODEL_CACHE_DIRECTORY = "/model-cache"
 
+# M4 step 6: only one thread loads the model and tokenizer. Without this,
+# when many questions arrived before the model was loaded (right after a
+# start), every one of them loaded its own copy at the same time, and the
+# backend ran out of memory and stopped (seen in the 16 Dec 2026 load
+# test). main.py also loads them once at start, in the background.
+_LOAD_LOCK = threading.Lock()
+
+
+def get_tokenizer() -> Tokenizer:
+    """The model's tokenizer, loaded once."""
+    with _LOAD_LOCK:
+        return _load_tokenizer()
+
 
 @lru_cache(maxsize=1)
-def get_tokenizer() -> Tokenizer:
+def _load_tokenizer() -> Tokenizer:
     """Load the model's tokenizer without automatic truncation."""
     tokenizer_path = hf_hub_download(
         repo_id="BAAI/bge-small-en-v1.5",
@@ -58,8 +72,29 @@ def validate_texts(texts: list[str]) -> None:
             )
 
 
-@lru_cache(maxsize=1)
 def get_embedding_model() -> TextEmbedding:
+    """The embedding model, loaded once."""
+    with _LOAD_LOCK:
+        return _load_embedding_model()
+
+
+def load_in_background() -> None:
+    """Load the tokenizer and model now, so the first questions after a
+    start don't wait for them (called by main.py at start)."""
+
+    def load():
+        try:
+            get_tokenizer()
+            get_embedding_model()
+        except Exception:
+            # The first question will try again and report any problem.
+            pass
+
+    threading.Thread(target=load, name="load-search-model", daemon=True).start()
+
+
+@lru_cache(maxsize=1)
+def _load_embedding_model() -> TextEmbedding:
     """Download if needed, then load once per process."""
     return TextEmbedding(
         model_name=EMBEDDING_MODEL_NAME,
@@ -94,4 +129,4 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     ):
         raise RuntimeError("Unexpected embedding dimension.")
 
-    return vectors
+    return vectors

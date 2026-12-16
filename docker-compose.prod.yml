@@ -1,0 +1,70 @@
+# KarmaVerse FAQ bot: setup for a real server (M4 step 6).
+#
+# Not for laptops: there, docker-compose.yml is used as before. On the
+# server, from this folder, with a .env made from .env.example:
+#
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Differences from the laptop setup:
+# - The code is built into the image (no folder mount, no --reload), so
+#   the bot only changes when it is rebuilt on purpose.
+# - Every part restarts by itself if it stops or the server reboots.
+# - Docker checks /health every 30 seconds and marks the backend
+#   "unhealthy" if it stops answering, for the hosting platform's alerts.
+# - The test routes (/debug) are always off here, whatever .env says.
+# - Which PDF is active is kept in its own storage (bot_state), so it
+#   survives rebuilds.
+# - No chat screen (Streamlit): the website and apps call the backend.
+# - The backend is only reachable from the server itself (127.0.0.1). The
+#   server's web front (HTTPS, e.g. nginx or a cloud load balancer) passes
+#   requests on to it. See docs/PRODUCTION.md.
+#
+# One backend copy to start with: on a laptop one copy served about 826
+# answers a minute in the M4 load test, several times the paid AI plan.
+
+services:
+  backend:
+    build: .
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - embedding_cache:/model-cache
+      - bot_state:/app/state
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STATE_DIR: /app/state
+      DEBUG_ROUTES: "false"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    depends_on:
+      - qdrant
+      - redis
+
+  qdrant:
+    image: qdrant/qdrant:v1.19.2
+    restart: unless-stopped
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  # The bot's own Redis, as on the laptop. To use the team's Redis instead,
+  # set REDIS_URL in .env (this one can then be removed).
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: >
+      redis-server --save "" --appendonly no
+      --maxmemory 64mb --maxmemory-policy volatile-lru
+
+volumes:
+  qdrant_storage:
+  embedding_cache:
+  bot_state:

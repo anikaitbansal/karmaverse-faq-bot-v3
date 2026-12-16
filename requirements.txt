@@ -1,9 +1,11 @@
-fastapi
-uvicorn[standard]
-groq
+# Exact versions, so every build installs the same, tested packages
+# (pinned 16 Dec 2026, M4 step 6). Change them only on purpose, then test.
+fastapi==0.167.0
+uvicorn[standard]==0.56.0
+groq==1.7.0
 openai==3.66.0
 streamlit==1.68.0
-requests
+requests==2.34.2
 
 qdrant-client==1.19.1
 fastembed==0.8.1

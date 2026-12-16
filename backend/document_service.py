@@ -9,9 +9,13 @@ from backend.embedding_service import EMBEDDING_MODEL_NAME
 from backend.vector_store import COLLECTION_NAME, INDEXING_LOCK
 
 
+# Which PDF is active. Kept in data/ on a laptop; a server sets STATE_DIR
+# to a folder that survives rebuilds (docker-compose.prod.yml, M4 step 6).
 STATE_FILE = (
-    Path(__file__).resolve().parent.parent
-    / "data"
+    Path(
+        os.getenv("STATE_DIR")
+        or Path(__file__).resolve().parent.parent / "data"
+    )
     / "document_settings.sqlite3"
 )
 
@@ -241,4 +245,4 @@ def delete_document(document_id: str) -> dict:
                 "active_document_id": (
                     get_active_document_id()
                 ),
-            }
+            }
