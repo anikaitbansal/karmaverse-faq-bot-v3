@@ -56,6 +56,7 @@ RULES_VERSION = "1"
 BACKEND = Path(__file__).resolve().parent
 FINGERPRINT_FILES = (
     BACKEND / "rag_service.py",
+    BACKEND / "keyword_search.py",
     BACKEND / "answer_style.py",
     BACKEND / "saved_answers.py",
     BACKEND.parent / "data" / "navigation_routes.json",

@@ -19,6 +19,7 @@ from backend.llm_service import (
     rewrite_settings,
 )
 from backend.answer_style import style_answer
+from backend.keyword_search import is_leftover, keyword_chunks
 from backend.retrieval_service import retrieve_chunks
 from backend.saved_answers import (
     find_saved_answer,
@@ -234,7 +235,13 @@ def numbers_in(text: str) -> set[str]:
         match.replace(",", "").rstrip(".")
         for match in NUMBER_PATTERN.findall(text or "")
     }
-MAX_SOURCE_PASSAGES = 5
+# Token cut, step 5 (22 Dec 2026): 3 passages instead of 5; 2 for each
+# question when a message holds several.
+MAX_SOURCE_PASSAGES = 3
+PASSAGES_BY_MEANING = 2
+PASSAGES_PER_QUESTION = 2
+# The waste category the rewrite adds for an item it doesn't know.
+SEARCH_HINT = re.compile(r"\s*\(search hint:\s*(?P<words>[^)]*)\)", re.IGNORECASE)
 
 # Short, casual questions score lower against document passages than
 # well-phrased ones. Grounding is still enforced afterwards: the model
@@ -1141,37 +1148,41 @@ def split_questions(text: str) -> list[str]:
 
 
 def retrieve_for_questions(
-    questions: list[str],
-    reserve_per_question: int = 2,
-    limit: int = MAX_SOURCE_PASSAGES,
+    standalone_question: str,
+    question: str,
 ) -> dict:
-    """Search with each phrasing and keep each chunk's best score.
+    """The FAQ passages for the answer call (token cut, step 5, Dec 2026).
 
-    The rewritten question matches the document's vocabulary; the
-    original wording catches cases where the rewrite drifted. For a
-    message with several questions, each question also searches on its
-    own and keeps its best passages, so one topic can't push out the
-    other.
+    Two searches work together: by meaning (Qdrant) and by exact words
+    (backend/keyword_search.py). One question gets the best 2 by meaning
+    and the best 1 by keywords; several questions in one message get the
+    best of each kind per question. If keywords add nothing new, the next
+    best by meaning takes the place.
+
+    The rewritten question matches the document's vocabulary; the user's
+    own wording is searched too, in case the rewrite drifted.
     """
-    unique_questions = []
+    hint = SEARCH_HINT.search(standalone_question)
+    parts = split_questions(SEARCH_HINT.sub("", standalone_question))
+    several = len(parts) > 1
+    cost_search = (
+        PICKUP_COST_SEARCH
+        if not several and PICKUP_COST.search(standalone_question)
+        else None
+    )
 
-    for item in questions:
-        cleaned = item.strip()
+    searches = {}
+    for text in (
+        *(parts if several else ()),
+        standalone_question,
+        question,
+        *((cost_search,) if cost_search else ()),
+    ):
+        if text.strip().lower() not in searches:
+            searches[text.strip().lower()] = retrieve_chunks(text)
 
-        if cleaned and cleaned.lower() not in {
-            existing.lower() for existing in unique_questions
-        }:
-            unique_questions.append(cleaned)
-
-    results = [
-        retrieve_chunks(item)
-        for item in unique_questions
-    ]
-
-    active_ids = {
-        result["active_document_id"]
-        for result in results
-    }
+    results = list(searches.values())
+    active_ids = {result["active_document_id"] for result in results}
 
     if len(active_ids) != 1:
         # The active document changed between searches.
@@ -1181,56 +1192,78 @@ def retrieve_for_questions(
             "chunks": [],
         }
 
-    best = {}
+    active_id = active_ids.pop()
 
-    for result in results:
-        for chunk in result["chunks"]:
-            current = best.get(chunk["chunk_id"])
+    def by_meaning(*found: dict) -> list[dict]:
+        best = {}
 
-            if current is None or chunk["score"] > current["score"]:
-                best[chunk["chunk_id"]] = chunk
+        for result in found:
+            for chunk in result["chunks"]:
+                current = best.get(chunk["chunk_id"])
 
+                if not is_leftover(chunk) and (
+                    current is None or chunk["score"] > current["score"]
+                ):
+                    best[chunk["chunk_id"]] = chunk
+
+        return sorted(
+            best.values(), key=lambda item: item["score"], reverse=True
+        )
+
+    everything = by_meaning(*results)
+
+    if not everything:
+        return {
+            "status": results[0]["status"],
+            "active_document_id": active_id,
+            "chunks": [],
+        }
+
+    known = {chunk["chunk_id"]: chunk for chunk in everything}
     chosen = {}
 
-    # First, each search's own top passages.
-    for result in results:
-        top = sorted(
-            result["chunks"],
-            key=lambda item: item["score"],
-            reverse=True,
-        )[:reserve_per_question]
+    def take(chunks: list[dict], up_to: int) -> None:
+        for chunk in chunks:
+            if len(chosen) >= up_to:
+                return
+            # The same passage found by meaning also has a score.
+            chosen.setdefault(
+                chunk["chunk_id"], known.get(chunk["chunk_id"], chunk)
+            )
 
-        for chunk in top:
-            if len(chosen) < limit:
-                chosen[chunk["chunk_id"]] = best[chunk["chunk_id"]]
+    if several:
+        for part in parts:
+            take(by_meaning(searches[part.lower()])[:1], len(chosen) + 1)
+            take(keyword_chunks(part, active_id), len(chosen) + 1)
 
-    # Then fill the remaining places with the best of the rest.
-    for chunk in sorted(
-        best.values(),
-        key=lambda item: item["score"],
-        reverse=True,
-    ):
-        if len(chosen) >= limit:
-            break
+        limit = PASSAGES_PER_QUESTION * len(parts)
+    else:
+        if cost_search:
+            take(by_meaning(searches[cost_search.lower()])[:1], 1)
 
-        chosen.setdefault(chunk["chunk_id"], chunk)
+        take(everything, PASSAGES_BY_MEANING)
 
-    chunks = sorted(
-        chosen.values(),
-        key=lambda item: item["score"],
-        reverse=True,
-    )
+        # The hint names the waste category, so its page is the one to add.
+        # Otherwise: the best page that isn't chosen yet.
+        if hint:
+            take(
+                keyword_chunks(hint.group("words"), active_id)[:1],
+                len(chosen) + 1,
+            )
+        else:
+            take(
+                keyword_chunks(standalone_question, active_id),
+                len(chosen) + 1,
+            )
 
-    statuses = {result["status"] for result in results}
+        limit = MAX_SOURCE_PASSAGES
+
+    take(everything, limit)
 
     return {
-        "status": (
-            "candidates_found"
-            if chunks
-            else next(iter(statuses))
-        ),
-        "active_document_id": active_ids.pop(),
-        "chunks": chunks,
+        "status": "candidates_found",
+        "active_document_id": active_id,
+        "chunks": list(chosen.values()),
     }
 
 
@@ -1399,24 +1432,9 @@ def _answer_from_active_pdf(
             return saved
 
     metrics.note_resolved_question(standalone_question)
-    sub_questions = split_questions(standalone_question)
-    extra_searches = (
-        [PICKUP_COST_SEARCH]
-        if len(sub_questions) == 1 and PICKUP_COST.search(standalone_question)
-        else []
-    )
 
     with metrics.stage("search"):
-        retrieval = retrieve_for_questions(
-            (sub_questions if len(sub_questions) > 1 else [])
-            + [standalone_question, question]
-            + extra_searches,
-            limit=(
-                MAX_SOURCE_PASSAGES + 1
-                if len(sub_questions) > 1
-                else MAX_SOURCE_PASSAGES
-            ),
-        )
+        retrieval = retrieve_for_questions(standalone_question, question)
 
     active_id = retrieval["active_document_id"]
     minimum_score = minimum_relevance_score()
@@ -1448,13 +1466,16 @@ def _answer_from_active_pdf(
             active_id,
         )
 
+    # A passage found only by keywords has no meaning score. It is kept when
+    # at least one passage is close enough in meaning; without that, the
+    # question is most likely not about KarmaVerse.
     chunks = [
         chunk
         for chunk in retrieval["chunks"]
-        if chunk["score"] >= minimum_score
+        if chunk["score"] is None or chunk["score"] >= minimum_score
     ]
 
-    if not chunks:
+    if all(chunk["score"] is None for chunk in chunks):
         return fallback(
             "low_relevance",
             active_id,

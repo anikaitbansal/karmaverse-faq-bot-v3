@@ -128,7 +128,11 @@ def note_passages(chunks: list[dict]) -> None:
         metrics.passages = [
             {
                 "page": chunk.get("page_number"),
-                "score": round(float(chunk.get("score") or 0), 3),
+                # None: found by keywords only (backend/keyword_search.py).
+                "score": (
+                    None if chunk.get("score") is None
+                    else round(float(chunk["score"]), 3)
+                ),
                 "characters": len(chunk.get("text") or ""),
             }
             for chunk in chunks
@@ -238,7 +242,9 @@ def summary(metrics: QuestionMetrics, result: str) -> dict:
 
     if metrics.passages:
         data["passages"] = ",".join(
-            f"p{item['page']}:{item['score']:.2f}" for item in metrics.passages
+            f"p{item['page']}:"
+            + ("words" if item["score"] is None else f"{item['score']:.2f}")
+            for item in metrics.passages
         )
 
     if metrics.retry:
