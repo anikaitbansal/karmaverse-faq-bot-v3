@@ -187,6 +187,44 @@ def unlisted_item(standalone_question: str, passages_text: str) -> str | None:
     return item
 
 
+def fix_falls_under(answer: str, missing_item: str) -> str:
+    """"An old oven falls under X and earns ..." -> "An old oven is not
+    listed by name in the KarmaVerse rates; the closest category is X, which
+    earns ...", plus the agent note (23 Dec 2026). Only for the asked-about
+    item, and only at the start of a sentence, so "the total comes under
+    1,000" is left alone."""
+    last_word = re.escape(missing_item.split()[-1])
+    match = re.search(
+        r"(?:^|(?<=[.!?\n])\s*)"
+        r"(?!(?:since|because|as|if|for|while|although|when)\b)"
+        rf"(?P<item>(?:[A-Za-z\-]+ ){{0,4}}{last_word})"
+        r"\s+(?P<verb>falls?|comes?)\s+under\s+",
+        answer,
+        re.IGNORECASE,
+    )
+
+    if not match:
+        return answer
+
+    is_or_are = "are" if match["verb"].lower() in ("fall", "come") else "is"
+    # "X and earns" reads badly after "the closest category is".
+    rest = re.sub(
+        r"^([^.,;:\n]{2,60}?) and (?=(?:earn|get|give)s?\b)",
+        r"\1, which ",
+        answer[match.end():],
+    )
+    fixed = (
+        f"{answer[:match.end('item')]} {is_or_are} not listed by name in the "
+        f"KarmaVerse rates; the closest category is {rest}"
+    )
+
+    if "confirms the category" not in fixed.lower():
+        gap = " " if fixed.rstrip().endswith((".", "!", "?")) else "\n\n"
+        fixed = f"{fixed.rstrip()}{gap}{AGENT_NOTE}"
+
+    return fixed
+
+
 def fix_classified_wording(answer: str, passages_text: str) -> str:
     passages = passages_text.lower()
     unlisted_found = False
@@ -1565,7 +1603,13 @@ def _answer_from_active_pdf(
         # Token cut, step 1 (Dec 2026): when the answer names the category
         # ("is classified under other textiles"), fix_classified_wording
         # below turns it into "is not listed by name ... closest category",
-        # so it isn't worth asking the model again.
+        # so it isn't worth asking the model again. "Falls under" and "comes
+        # under" are turned into the same wording here (23 Dec 2026).
+        if not_told_unlisted:
+            generated.answer = fix_falls_under(
+                generated.answer.strip(), missing_item
+            )
+
         if not_told_unlisted and "not listed by name" in fix_classified_wording(
             generated.answer, passages_text
         ).lower():

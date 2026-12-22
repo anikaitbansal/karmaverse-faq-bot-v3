@@ -36,6 +36,14 @@ COMMON_WORDS = frozenset(
 )
 # The rewrite says "KarmaCoins"; most FAQ pages say "coins".
 SAME_WORD = {"karmacoins": "coin", "karmacoin": "coin", "xp": "coin"}
+# The FAQ only says "shoes", but the rewrite's hint for them is "footwear".
+SAME_WORD.update(
+    dict.fromkeys(
+        "shoe footwear sneaker sneakers sandal sandals chappal chappals "
+        "slipper slippers boot boots".split(),
+        "shoes",
+    )
+)
 ENDINGS = ("ing", "ies", "es", "s", "ed")
 WORD = re.compile(r"[a-z0-9\u20b9]+")
 
