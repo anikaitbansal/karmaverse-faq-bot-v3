@@ -488,7 +488,7 @@ def run_rag_answer(
 )
 def chat(request: ChatRequest):
     # M3 items 2 and 3 and the daily cap: one question at a time per user,
-    # 2 seconds after an answer, 6 a minute, 100 a day (backend/limits.py).
+    # 2 seconds after an answer, 6 a minute, 30 a day (backend/limits.py).
     try:
         user_id = start_question(request.user_id)
     except LimitError as error:

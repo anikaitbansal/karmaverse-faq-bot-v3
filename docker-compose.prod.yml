@@ -11,7 +11,8 @@
 # - Every part restarts by itself if it stops or the server reboots.
 # - Docker checks /health every 30 seconds and marks the backend
 #   "unhealthy" if it stops answering, for the hosting platform's alerts.
-# - The test routes (/debug) are always off here, whatever .env says.
+# - The test routes (/debug) are always off here, whatever .env says, and
+#   the daily limits per user are always on.
 # - Which PDF is active is kept in its own storage (bot_state), so it
 #   survives rebuilds.
 # - No chat screen (Streamlit): the website and apps call the backend.
@@ -39,6 +40,7 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       STATE_DIR: /app/state
       DEBUG_ROUTES: "false"
+      USER_DAILY_LIMITS: "on"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
       interval: 30s
