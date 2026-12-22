@@ -178,7 +178,7 @@ Expected: a follow-up asked in the same chat may still take the normal time, bec
 
 ## 3. Automatic test script
 
-The script asks the bot prepared questions in **6 groups** and checks the result, the buttons, words the answer must include and words it must **not** include (for example a calculated total like "520").
+The script asks the bot prepared questions in **7 groups** and checks the result, the buttons, words the answer must include and words it must **not** include (for example a calculated total like "520").
 
 | Group | Questions | What it covers |
 |---|---|---|
@@ -188,6 +188,7 @@ The script asks the bot prepared questions in **6 groups** and checks the result
 | `earning` | 10 | Ways to earn coins, typos, pickups and cancelling; "redeem" (Wallet) versus "buy something" (Store) |
 | `quiz` | 7 | The daily quiz, referrals, "what can I do on the app" |
 | `followups` | 9 | Follow-up questions, tester tickets, the support phone |
+| `longchat` | 4 | Follow-ups after a long chat. The last one refers to the very first question, which the bot may no longer see |
 
 Run **one group at a time**:
 

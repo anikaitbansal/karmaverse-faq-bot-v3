@@ -55,7 +55,62 @@ GROUPS = {
     "earning": "Earning and redeeming coins, pickups",
     "quiz": "Quiz, referral and the app",
     "followups": "Follow-up questions and tester tickets",
+    "longchat": "Follow-ups after a long chat (7 earlier questions)",
 }
+
+# Earlier questions and answers for the longchat group (token cut, step 3).
+# The answers are the bot's own, from the 22 Dec 2026 run.
+TURNS = {
+    "quiz": ("how many questions are in the quiz",
+             "The daily eco-quiz has 3 questions."),
+    "book": ("someone come take my trash",
+             "Tap Schedule a pickup on the Home screen (or in the Orders "
+             "tab). Then:\n- Step 1: choose your items from the categories, "
+             "mark appliances and electronics as Working or Not Working, set "
+             "the quantity and tap Continue.\n- Step 2: choose a pickup date, "
+             "a time slot and your address, add any special instructions, and "
+             "tap Confirm pickup. The booking is confirmed only when a Pickup "
+             "ID is shown."),
+    "cancel": ("cancel my booking",
+               "You can cancel a pickup until an agent is assigned: open "
+               "Orders, tap the pickup, tap Cancel booking, then Yes, cancel. "
+               "Once an agent is assigned, the pickup can no longer be "
+               "cancelled."),
+    "redeem": ("How do I redeem my karma coins?",
+               "To redeem your KarmaCoins, open the Wallet tab and tap "
+               "Redeem. Choose whether you want to redeem pickup coins or "
+               "reward coins, enter the number of coins you wish to redeem, "
+               "and then provide either your bank details (account holder "
+               "name, bank account number, IFSC code and branch name) or your "
+               "UPI ID. No KYC is required."),
+    "refer": ("how do i invite a friend",
+              "Open Refer & earn (Home > Refer now, or Profile > My network) "
+              "to see your unique referral code and share it. You both "
+              "receive 1,000 bonus KarmaCoins."),
+    "balance": ("how to check my balance?",
+                "Open the Wallet tab. It shows your total KarmaCoins XP, your "
+                "pickup coins and reward coins with their rupee value, your "
+                "Reward Streak tier, and a list of recent transactions."),
+    "app": ("Is there a KarmaVerse mobile app?",
+            "Yes, KarmaVerse has a mobile app. It is available on both "
+            "Android and iOS and can be downloaded from the Google Play Store "
+            "or the Apple App Store."),
+    "paper": ("how much does 1 kg of newspaper fetch me",
+              "Newspapers earn 120 KarmaCoins (\u20b912) per kg."),
+    "support": ("customer care number",
+                "You can contact KarmaVerse support by emailing "
+                "info@karmaverse.earth or calling +91 99071 91928."),
+}
+
+
+def chat(*names):
+    """Earlier messages, oldest first."""
+    return [
+        (role, content)
+        for name in names
+        for role, content in zip(("user", "assistant"), TURNS[name])
+    ]
+
 
 CASES = [
     # --- 1. Money and rates (M2: no AI maths, rupees only as in the PDF) ---
@@ -222,6 +277,34 @@ CASES = [
      "expect": "answered", "routes": {"wallet"}},
     {"group": "followups", "q": "how can i use my coins?",
      "expect": "answered", "routes": {"wallet"}},
+
+    # --- 7. Follow-ups after a long chat (token cut, step 3) ---
+    # "it" is the last topic
+    {"group": "longchat", "q": "how long does it last?",
+     "history": chat("book", "cancel", "redeem", "balance", "app", "support",
+                     "quiz"),
+     "expect": "answered", "routes": {"daily_quiz"},
+     "contains": ["minute|60 seconds"]},
+    # A new topic after a long chat about something else
+    {"group": "longchat", "q": "what is 1 coin worth?",
+     "history": chat("quiz", "app", "support", "refer", "paper", "book",
+                     "cancel"),
+     "expect": "answered", "routes": {"wallet"},
+     "contains": ["Seedling", "Evergreen"]},
+    # The topic is 3 questions back: still inside the last 6 messages
+    {"group": "longchat", "q": "and when do i get that bonus?",
+     "history": chat("book", "cancel", "redeem", "paper", "refer", "balance",
+                     "app"),
+     "expect": "answered", "routes": {"refer_friends"},
+     "contains": ["sign", "verif"]},
+    # The topic is 7 questions back: outside the last 6 messages. May fail
+    # once step 3 is in; it shows what is lost, it is not a must-pass.
+    {"group": "longchat",
+     "q": "going back to the first thing i asked, how long does it take?",
+     "history": chat("quiz", "book", "cancel", "redeem", "balance", "app",
+                     "support"),
+     "expect": "answered", "routes": {"daily_quiz"},
+     "contains": ["minute|60 seconds"]},
 ]
 
 
