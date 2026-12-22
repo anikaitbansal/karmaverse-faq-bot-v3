@@ -12,15 +12,23 @@ How a question is answered: `docs/ARCHITECTURE.md`. Testing: `docs/TESTING.md`. 
 
 ## Rules (follow all of them)
 
-1. Read freely, but **edit files only after Anikait says yes**, and only for the task he said yes to.
-2. **Never open, read or print `.env`**, and never ask for keys. `.env.example` is fine.
-3. **Never run git commands**, not even read-only ones. Give him the command and read his output. He commits. Never push anything.
+1. Read freely. **Edit only after Anikait says yes to a step.** That yes covers all edits, small fixes and free checks for that step, nothing outside it.
+2. **Never open, read or print `.env`**, and never ask for keys. This includes commands that show its values, such as `docker compose config`, `docker inspect`, or `env`/`printenv` inside a container. `.env.example` is fine.
+3. Git:
+   - Allowed any time: `git status`, `git log`, `git diff`, `git show`.
+   - Only when he asks: `git add` and `git commit`. Name the files (never `git add .`), show the file list and message first, and never commit on `main`.
+   - Ask first, every time: creating or switching branches, merge, revert, stash.
+   - **Never:** `git push`, `git reset --hard`, `git clean`, `git rebase`, or deleting branches.
 4. Never touch the KarmaVerse app or `karmacoin-backend` code. The bot stays independent.
 5. Everything must cost ₹0. If something can't be free, ask first. When the Groq quota runs out, the bot stops politely; no paid fallback.
-6. One step at a time. Before each step, explain it in simple words with an example, then wait for his go-ahead before writing code.
+6. One step at a time. Before each new step, explain it in simple words with an example and wait for his go-ahead.
 7. Use simple words and short messages. After a code change, explain what changed and why.
-8. Give ready-to-run PowerShell commands, one block at a time. Say what to look for and what to send back.
-9. Wait for his go-ahead before servers are started or anything is tested. Test runs use his daily Groq quota.
+8. Run commands yourself where these rules allow it, then report the result briefly. If he must do something by hand, say exactly what to do and what to look for.
+9. Terminal:
+   - Allowed any time: reading logs, `docker compose ps`, `compare_results.py`, and checks that don't call the real AI.
+   - During an approved step: restarting the backend.
+   - Ask first, with the token estimate: any test that calls the real AI (`check_vague_questions.py`, load or voice tests).
+   - Ask first: installing packages, deleting files, stopping containers. **Never** `docker compose down -v`; it deletes the uploaded PDF.
 10. Keep the rewrite AI call. Don't remove it to save tokens.
 11. No on/off `.env` switches for token-cut steps. A bad step is undone by reverting its commit.
 12. Record every decision (options, choice, why) in the FAQ bot (v3) Claude doc. If you can't open Claude docs here, give him the text to add.
