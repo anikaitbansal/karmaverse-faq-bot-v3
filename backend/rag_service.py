@@ -84,6 +84,12 @@ ROUTE_DESCRIPTIONS = {
 
 MAX_NAVIGATION_ACTIONS = 3
 
+# Token cut, step 3 (decided 22 Dec 2026): how much earlier chat the AI
+# gets. The rewrite needs only the recent part to know what "it" means: the
+# last 3 questions and answers. The answer call gets the rewritten,
+# stand-alone question and no earlier chat, unless the rewrite failed.
+CHAT_MESSAGES_FOR_AI = 6
+
 # Answers must be in English (M2). Hindi (Devanagari) letters in an answer
 # are logged so they show up in testing; the answer is still shown.
 HINDI_SCRIPT = re.compile(r"[\u0900-\u097F]")
@@ -1321,7 +1327,7 @@ def _answer_from_active_pdf(
     usable_history = []
 
     if history_document_id == current_document_id:
-        usable_history = list(history or [])[-20:]
+        usable_history = list(history or [])[-CHAT_MESSAGES_FOR_AI:]
 
     while (
         usable_history
@@ -1346,6 +1352,10 @@ def _answer_from_active_pdf(
         if saved:
             return saved
 
+    # Only used when the rewrite fails: without a stand-alone question, the
+    # answer call has to work out "it" and "them" from the chat itself.
+    answer_history = []
+
     try:
         standalone_question = rewrite_followup(
             question,
@@ -1356,6 +1366,7 @@ def _answer_from_active_pdf(
         # user's own words instead.
         logger.warning("Rewrite skipped: %s", error)
         standalone_question = question
+        answer_history = usable_history
 
     # Not a KarmaVerse question (for example TV dialogue picked up by the
     # mic): the fallback reply, with no search and no answer call.
@@ -1474,11 +1485,11 @@ def _answer_from_active_pdf(
     answer_payload = {
         "question": hide_amounts(question),
         "resolved_question": hide_amounts(standalone_question),
-        "recent_conversation": usable_history,
+        "recent_conversation": answer_history,
         "source_passages": source_passages,
     }
 
-    metrics.note_history("answer", usable_history)
+    metrics.note_history("answer", answer_history)
     metrics.note_passages(chunks)
 
     # Numbers the answer may contain: those in the question and the PDF
