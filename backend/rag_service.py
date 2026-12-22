@@ -412,6 +412,8 @@ Evidence:
   written, without "per kg") or join excerpts from different passages:
   use separate evidence items. Never invent source IDs, document names or
   page numbers.
+- Quote only the sentence or list lines that prove the answer, never a
+  whole passage, and don't quote the same text twice.
 - Every quote is checked word for word; one quote that isn't found
   exactly rejects the whole answer.
 - Every number in the answer (coins, rupees, days, times, counts, phone
@@ -1534,6 +1536,7 @@ def _answer_from_active_pdf(
             "grounded_pdf_answer",
         )
 
+        metrics.note_evidence([item.quote for item in generated.evidence])
         answered = generated.status == "answered"
 
         calculated = (

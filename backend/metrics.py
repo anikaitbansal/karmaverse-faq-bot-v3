@@ -20,7 +20,8 @@ One log line per question, for example:
 Token cut, step 0 (Dec 2026): the line also says why an answer was asked
 again (retry_checks), how much earlier chat each call received
 (rewrite_history / answer_history, "messages/characters"), which PDF pages
-were sent (passages, "page:score") and how many AI requests failed.
+were sent (passages, "page:score"), how much was quoted as proof
+(evidence, "quotes/characters") and how many AI requests failed.
 
 The line never contains the question or the answer. /debug/answer also
 returns the same numbers as "metrics" so the test script can print them,
@@ -59,6 +60,7 @@ class QuestionMetrics:
         self.stage_calls: dict[str, int] = {}
         self.history: dict[str, tuple[int, int]] = {}
         self.passages: list[dict] = []
+        self.evidence: tuple[int, int] | None = None
         self.retry: dict | None = None
         self.resolved_question = ""
 
@@ -137,6 +139,14 @@ def note_passages(chunks: list[dict]) -> None:
             }
             for chunk in chunks
         ]
+
+
+def note_evidence(quotes: list[str]) -> None:
+    """How many quotes the first answer gave as proof, and their length."""
+    metrics = _current.get()
+
+    if metrics is not None:
+        metrics.evidence = (len(quotes), sum(len(quote) for quote in quotes))
 
 
 def note_retry(checks: dict, first_answer: str) -> None:
@@ -246,6 +256,9 @@ def summary(metrics: QuestionMetrics, result: str) -> dict:
             + ("words" if item["score"] is None else f"{item['score']:.2f}")
             for item in metrics.passages
         )
+
+    if metrics.evidence:
+        data["evidence"] = "/".join(str(value) for value in metrics.evidence)
 
     if metrics.retry:
         data["retry_checks"] = ",".join(metrics.retry["checks"])
