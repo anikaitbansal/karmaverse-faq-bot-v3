@@ -53,9 +53,9 @@ Saved state:
 - **Per user** (`start_question`; the user is the anonymous ID now, the verified login at integration, through the single function `identify_user`):
   - one question at a time (`wait_for_answer`, 409);
   - 2 seconds after the last answer, at most 6 a minute (`too_fast`, 429);
-  - 100 a day, India time (`daily_limit`, 429).
+  - 30 a day, typed and spoken together, India time (`daily_limit`, 429). `USER_DAILY_LIMITS=off` in `.env` switches this one off for testers; production always keeps it on.
 
-  Voice recordings count separately with the same numbers. All numbers can be set in `.env`. `finish_question` frees the user when the answer is sent or fails.
+  Voice recordings have their own count: 6 a minute, and 45 a day as a safety limit (`voice_daily_limit`). A user with no questions left can't record either (`daily_limit`). All numbers can be set in `.env`. `finish_question` frees the user when the answer is sent or fails.
 - **The AI queue** (M4 step 4, `backend/ai_queue.py`): before each AI call (rewrite, answer, speech-to-text) the bot books the call's place with that model's per-minute allowance, in Redis so every copy shares one line.
   - Each model has a requests bucket and a tokens bucket that refill evenly over a minute. Defaults are Groq's free limits, 10 requests and 8,000 tokens a minute per model.
   - With room, the call goes out at once. Otherwise it waits its turn, first come first served.
@@ -77,16 +77,18 @@ Saved state:
    The user's amounts ("5.2 kg", "500 coins") are hidden from the answer step, so the AI can't multiply them. If the message is not something a KarmaVerse user would ask (TV dialogue picked up by the mic, news, unrelated topics), the rewrite returns `OFF_TOPIC` and the bot gives the fallback reply straight away, with no search. If this step fails, the bot searches with the user's own words.
 
    **Saved answer, level 2** (`/chat` only): if exactly this rewritten question was answered well in the last 24 hours, that answer is returned, saving the answer call. Not for item rates (questions with a search hint). A first question that matches here is also saved at level 1 for its own wording.
-3. **Search the PDF:** both the rewritten question and the original are turned into vectors and searched in Qdrant, filtered to the active PDF only. The best 5 pieces are kept.
+3. **Search the PDF:** both the rewritten question and the original are turned into vectors and searched in Qdrant, filtered to the active PDF only. The best 5 pieces are kept (6 when the message holds several questions). A question about what the pickup costs is also searched as "Is the waste pickup free?".
 4. **Match check:** pieces scoring below `RAG_MIN_SCORE` (default 0.50) are dropped. If none are left, the bot gives the fallback reply.
-5. **Groq call 2, answer:** the model gets the question, the PDF pieces, the recent conversation and the list of allowed buttons. It must return structured JSON: an answer, exact quotes from the pieces as evidence, and up to 3 button IDs, or "fallback" if the pieces don't answer the question.
+5. **Groq call 2, answer:** the model gets the fixed instructions with the list of allowed buttons, then the question, the recent conversation and the PDF pieces. What never changes comes first, so the provider can reuse it from its cache. It must return structured JSON: an answer, exact quotes from the pieces as evidence, and up to 3 button IDs, or "fallback" if the pieces don't answer the question.
 6. **Verify:** the answer is rejected (and replaced with the fallback) if it is empty or too long, contains a web link, or has no evidence.
    - **Every quote and every number** (M3 item 7, `evidence_problems`): every evidence quote must be found word for word in the PDF pieces, and every number in the answer must appear in a found quote or the question (list numbering ignored).
    - **One retry with a correction:** the answer is sent back to the model once, listing every problem found, if:
      - a quote isn't in the pieces, or a number isn't in any quote;
      - it contains a number that is in neither the question nor the PDF pieces (it calculated a total);
      - it gives an item rate without saying per kg or per piece;
-     - it doesn't say that an unlisted item is "not listed by name".
+     - it doesn't say that an unlisted item is "not listed by name", and the code can't correct the wording itself (see "Unlisted items" below).
+
+     A quote that joins exact sentences of one piece with "..." is accepted when every part is found word for word, in order.
 
      If a quote or a number still fails after the retry, the reply is the fallback (`unverified_evidence` / `unproven_numbers`).
    - **Unlisted items:** wording such as "is classified as" is rewritten in code to "is not listed by name… the closest category is…", with "The pickup agent confirms the category at pickup."
@@ -148,7 +150,7 @@ Checks run cheapest first, so most bad recordings are refused without using quot
 |---|---|---|
 | 1 | User ID present (`X-User-Id` header, 8-64 letters, digits, `-` or `_`) | `missing_user_id` |
 | 2 | No question being answered and no unanswered voice question from this user (shared with `/chat`). The voice one is freed when `/chat` answers or fails, or after 2 minutes | `wait_for_answer` |
-| 3 | Per-user speed and daily cap for recordings: 2 s after the last answer, 6 a minute, 100 a day (`backend/limits.py`) | `too_fast`, `daily_limit` |
+| 3 | Per-user speed and daily cap for recordings: 2 s after the last answer, 6 a minute, 30 questions a day shared with typed ones, and 45 recordings a day (`backend/limits.py`) | `too_fast`, `daily_limit`, `voice_daily_limit` |
 | 3b | The bot has used less than 90% of the day's free voice allowance (Groq counts every request as at least 10 s; counted in Redis, UTC days) | `voice_daily_limit` |
 | 4 | At most 2 MB, checked while reading (`main.py`) | `too_large` |
 | 5 | WAV, WebM, OGG or M4A, judged by the file's first bytes (MP3 and 3GP are refused) | `unsupported_format` |
@@ -287,7 +289,7 @@ See [`.env.example`](../.env.example).
 - **Server (M4 step 6):** `WEB_THREADS` (100, how many requests one backend works on at once; FastAPI's own default is 40) and `STATE_DIR` (where the active-PDF setting is kept; `data/` by default, a separate storage in `docker-compose.prod.yml`). Production setup and checklist: [`PRODUCTION.md`](PRODUCTION.md). The PDF search uses one shared Qdrant connection for every question.
 - **AI queue (M4 step 4):** `CHAT_REQUESTS_PER_MINUTE`, `CHAT_TOKENS_PER_MINUTE`, the same with `REWRITE_` (default: as `CHAT_`), `STT_REQUESTS_PER_MINUTE`, and `QUEUE_MAX_WAIT_SECONDS` (30). Defaults are Groq's free limits for Groq models, and no queue for other providers until numbers are set; `0` or `off` switches a bucket off.
 - **Voice tuning:** the `VOICE_*` lines in `.env.example`.
-- **M3:** `ADMIN_KEY`, `DEBUG_ROUTES`, the per-user limits `USER_MIN_GAP_SECONDS`, `USER_QUESTIONS_PER_MINUTE`, `USER_RECORDINGS_PER_MINUTE`, `USER_QUESTIONS_PER_DAY`, `USER_RECORDINGS_PER_DAY`, and `REDIS_URL` / `REDIS_KEY_PREFIX` to use another Redis.
+- **M3:** `ADMIN_KEY`, `DEBUG_ROUTES`, the per-user limits `USER_MIN_GAP_SECONDS`, `USER_QUESTIONS_PER_MINUTE`, `USER_RECORDINGS_PER_MINUTE`, `USER_QUESTIONS_PER_DAY`, `USER_RECORDINGS_PER_DAY`, `USER_DAILY_LIMITS` (`off` for testers), and `REDIS_URL` / `REDIS_KEY_PREFIX` to use another Redis.
 - **Set in `docker-compose.yml`:** `QDRANT_URL`, `API_URL`, `KARMAVERSE_WEB_URL` and the default `REDIS_URL` (the bot's own Redis).
 
 Main limits in the code:
@@ -297,10 +299,11 @@ Main limits in the code:
 | Question length | 500 characters | `schemas.py`, `frontend/app.py` |
 | History sent | last 20 messages, max 12,000 characters (the backend refuses more) | `frontend/app.py`, `schemas.py`, `rag_service.py` |
 | Request size | 128 KB (PDF upload 11 MB, voice 2 MB) | `main.py` |
-| Per user | 1 question at a time; 2 s gap; 6 questions and 6 recordings a minute; 100 of each a day | `limits.py`, `.env` |
+| Per user | 1 question at a time; 2 s gap; 6 questions and 6 recordings a minute; 30 questions a day (typed and spoken together); 45 recordings a day | `limits.py`, `.env` |
 | Saved answers | 24 hours | `saved_answers.py` |
 | PDF pieces given to the model | 5 | `MAX_SOURCE_PASSAGES` |
 | Buttons per answer | 3 | `MAX_NAVIGATION_ACTIONS` |
+| Longest AI reply | 1,024 tokens on gpt-oss models, 4,096 on others | `MAX_REPLY_TOKENS` in `llm_service.py` |
 | AI request (answers, rewrite) | 60 s timeout, 3 automatic retries (rewrite model: 1, then the main model) | `call_structured` |
 | Voice recording | 1-30 s (31 s with margin), 2 MB, WAV / WebM / OGG / M4A | `voice_service.py`, `frontend/app.py` |
 | Speech-to-text request | 30 s timeout, 2 automatic retries | `call_speech_to_text` |

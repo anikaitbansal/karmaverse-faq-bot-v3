@@ -234,6 +234,11 @@ Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so e
 - **PASS**: the bot answered (or correctly refused) with the expected buttons and wording.
 - Under each answer, `time:` shows how long it took (rewrite / search / answer) and `tokens:` how many tokens it used (in, of which cached and free, and out). The end shows the average per question.
 - Every run is saved to `tests/results/<group>_<date-time>.json` (full answers, times, tokens), so later runs can be compared side by side. That folder is not committed to git.
+- To name a run, add `--label NAME`. `--only-failed FILE` asks again only the questions that failed in a saved file. To see one run, or two side by side (tokens, retries, PASS/FAIL changes, questions a day; no quota used):
+  ```bash
+  docker compose exec backend python tests/compare_results.py step0
+  docker compose exec backend python tests/compare_results.py step0 step124
+  ```
 - **FAIL**: the reason is printed under the question (wrong status, missing button, missing words, or words that shouldn't be there).
 - The AI words its answers slightly differently each time. If a question fails once but passes when you run it again, report it as "flaky", not as broken.
 - If a question shows `HTTP 503` even after the script's retries, the day's quota has run out; stop and try the next day.
@@ -246,7 +251,7 @@ These are known and planned. Please don't report them as bugs, but do tell us if
 |---|---|
 | It only knows the FAQ PDF | General questions (climate change, recycling tips, etc.) get the "couldn't find an answer" reply. Answering environment topics from general knowledge is planned. |
 | Chat history isn't saved | Refreshing the page or closing the tab loses the conversation. Saved history is planned. |
-| Per-user limits | One question at a time, 2 seconds after an answer, 6 a minute, 100 a day. Testers who need more can raise `USER_QUESTIONS_PER_DAY` in their own `.env`. |
+| Per-user limits | One question at a time, 2 seconds after an answer, 6 a minute, 30 a day (typed and spoken together). Testers can switch the daily limit off with `USER_DAILY_LIMITS=off` in their own `.env`, then `docker compose up -d --force-recreate backend`. Groq's own daily quota still applies. |
 | Saved answers | A question already answered well in the last 24 hours can come back instantly. Only exact repeats are reused; a differently worded question is answered fresh. |
 | Replies are in English | Hindi and Hinglish questions (typed or spoken) are understood, but answers come in English. Spoken Hinglish may be shown translated into English. |
 | The read-aloud voice differs by device | Read-aloud uses your device's own voice, so it sounds different on each computer or phone. There's no voice choice inside the bot yet (planned). |

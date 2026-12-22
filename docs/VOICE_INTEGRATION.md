@@ -31,7 +31,7 @@ If step 2 is refused, show the refusal message as the bot's reply and read its `
 
 ## 2. The anonymous user ID
 
-Each device keeps one random ID, used by the bot's per-user limits (M3): one question at a time, 2 seconds after an answer, 6 questions and 6 recordings a minute, 100 of each a day (India time).
+Each device keeps one random ID, used by the bot's per-user limits (M3): one question at a time, 2 seconds after an answer, 6 questions and 6 recordings a minute, 30 questions a day typed and spoken together, and 45 recordings a day (India time).
 
 At integration this anonymous ID is replaced by the user's account, taken from the verified login token on the bot's side (the method is still to be agreed with the team). Until then, use the anonymous ID below.
 
