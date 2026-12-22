@@ -659,6 +659,8 @@ def rewrite_followup(
         )
         rewrite = None
 
+    metrics.note_history("rewrite", history)
+
     # First questions and follow-ups use the same normalization step.
     try:
         result = call_structured(
@@ -1421,6 +1423,9 @@ def _answer_from_active_pdf(
         "approved_navigation_options": approved_navigation_options,
     }
 
+    metrics.note_history("answer", usable_history)
+    metrics.note_passages(chunks)
+
     # Numbers the answer may contain: those in the question and the PDF
     # passages. Anything else means the model calculated (not allowed).
     allowed_numbers = numbers_in(
@@ -1542,6 +1547,23 @@ def _answer_from_active_pdf(
             )
 
         if corrections:
+            metrics.note_retry(
+                {
+                    name: found
+                    for name, found in (
+                        ("calculated_number", sorted(calculated)),
+                        ("rate_without_unit", no_unit),
+                        ("quote_not_found", unmatched_quotes),
+                        ("number_not_in_quote", sorted(unproven_numbers)),
+                        (
+                            "unlisted_item_not_said",
+                            missing_item if not_told_unlisted else None,
+                        ),
+                    )
+                    if found
+                },
+                generated.answer,
+            )
             answer_payload["correction"] = " ".join(corrections)
             generated = call_structured(
                 SYSTEM_PROMPT,

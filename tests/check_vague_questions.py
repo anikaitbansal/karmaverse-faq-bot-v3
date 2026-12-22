@@ -5,6 +5,12 @@ Run it against the running backend (Docker must be up), one group at a time:
     docker compose exec backend python tests/check_vague_questions.py --list
     docker compose exec backend python tests/check_vague_questions.py --models
     docker compose exec backend python tests/check_vague_questions.py --group money
+    ... --group money --label step0 --commit 82598b0
+    ... --only-failed tests/results/step0_money_20261223-1000.json
+
+--label names a run ("step0"), so tests/compare_results.py can find it and
+put two runs side by side. --only-failed asks again only the questions that
+failed in a saved run.
 
 Why groups (decided 10 Dec 2026): with openai/gpt-oss-120b one question uses
 about 7,000 tokens. Groq's free tier allows about 8,000 tokens a minute and
@@ -28,6 +34,7 @@ Edit CASES to add your own questions. For each case:
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -327,6 +334,27 @@ def has(answer_text, wanted):
     return any(part.lower() in answer_text for part in wanted.split("|"))
 
 
+def read_results(path):
+    """(details of the run, results) from a saved file, old or new format."""
+    saved = json.loads(Path(path).read_text(encoding="utf-8"))
+
+    if isinstance(saved, list):
+        return {}, saved
+
+    return saved, saved["results"]
+
+
+def find_results_file(name):
+    """The file as given, or by its name inside tests/results/."""
+    folder = Path(__file__).resolve().parent / "results"
+
+    for path in (Path(name), folder / Path(name.replace("\\", "/")).name):
+        if path.is_file():
+            return path
+
+    sys.exit(f"Can't find the results file {name!r}.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Ask the bot one group of test questions."
@@ -340,9 +368,36 @@ def main():
                              "test question (after switching a model)")
     parser.add_argument("--pause", type=int, default=PAUSE_SECONDS,
                         help=f"seconds between questions (default {PAUSE_SECONDS})")
+    parser.add_argument("--label", default="",
+                        help="a name for this run, for example step0")
+    parser.add_argument("--commit", default="",
+                        help="the code's commit, saved with the results")
+    parser.add_argument("--only-failed", metavar="FILE",
+                        help="ask again only the questions that failed in "
+                             "this saved results file")
     args = parser.parse_args()
 
-    if args.list or not (args.group or args.models):
+    if args.label and not re.fullmatch(r"[A-Za-z0-9.-]{1,30}", args.label):
+        sys.exit("--label: use letters, digits, dots and hyphens only "
+                 "(up to 30).")
+
+    failed_file = None
+    failed_questions = set()
+
+    if args.only_failed:
+        if args.group:
+            sys.exit("Use --group or --only-failed, not both.")
+        failed_file = find_results_file(args.only_failed)
+        failed_run, old_results = read_results(failed_file)
+        failed_questions = {item["q"] for item in old_results
+                            if not item["ok"]}
+        args.label = args.label or failed_run.get("label", "")
+        if not failed_questions:
+            print(f"No failed questions in {failed_file.name}. "
+                  "Nothing to do.")
+            return
+
+    if args.list or not (args.group or args.models or failed_file):
         print("Groups (run one at a time with --group NAME):\n")
         for name, about in GROUPS.items():
             count = sum(case["group"] == name for case in CASES)
@@ -365,7 +420,15 @@ def main():
         check_models(document_id)
         return
 
-    cases = [case for case in CASES if case["group"] == args.group]
+    if failed_file:
+        cases = [case for case in CASES if case["q"] in failed_questions]
+        if not cases:
+            sys.exit("The failed questions are no longer in the test list.")
+        # A saved file holds one group.
+        args.group = cases[0]["group"]
+        print(f"Only the failed questions of {failed_file.name}:")
+    else:
+        cases = [case for case in CASES if case["group"] == args.group]
 
     paid = sum(not case.get("free") for case in cases)
     print(f"Group {args.group}: {len(cases)} questions, "
@@ -379,7 +442,24 @@ def main():
     passed = 0
     # M4 step 2: every answer with its time and tokens is saved to
     # tests/results/ (not in git), so later runs can be compared with it.
+    # Saved again after every question, so a stopped run keeps its answers.
     saved_results = []
+    results_dir = Path(__file__).resolve().parent / "results"
+    results_dir.mkdir(exist_ok=True)
+    results_file = results_dir / (
+        (f"{args.label}_" if args.label else "")
+        + f"{args.group}_{time.strftime('%Y%m%d-%H%M%S')}.json"
+    )
+    run = {
+        "label": args.label,
+        "group": args.group,
+        "commit": args.commit,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "document_id": document_id,
+        "only_failed_of": failed_file.name if failed_file else None,
+        "questions_planned": len(cases),
+        "results": saved_results,
+    }
     total_seconds = 0.0
     total_tokens = [0, 0, 0]
 
@@ -445,6 +525,8 @@ def main():
                   f" (cached {numbers.get('tokens_cached', 0):,})"
                   f", out {numbers.get('tokens_out', 0):,}"
                   f"  |  AI calls {numbers.get('ai_calls', 0)}")
+            if numbers.get("retry_checks"):
+                print(f"      asked again because: {numbers['retry_checks']}")
             if not case.get("free"):
                 total_seconds += numbers.get("total_seconds") or 0
                 total_tokens[0] += numbers.get("tokens_in", 0)
@@ -454,12 +536,24 @@ def main():
         saved_results.append({
             "q": case["q"],
             "ok": bool(ok),
+            "problems": (
+                ([f"status {status}, expected {case['expect']}"]
+                 if not status_ok else [])
+                + (["wrong buttons or contact details"]
+                   if not routes_ok else [])
+                + [f"missing: {word}" for word in missing_words]
+                + [f"should not contain: {word}" for word in unwanted_words]
+            ),
             "status": status,
             "reason": result.get("reason"),
             "buttons": sorted(buttons),
             "answer": result.get("answer"),
             "metrics": numbers,
         })
+        results_file.write_text(
+            json.dumps(run, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
 
         next_case = cases[number] if number < len(cases) else None
         if next_case and not (case.get("free") and next_case.get("free")):
@@ -473,15 +567,6 @@ def main():
               f"{(total_tokens[0] + total_tokens[2]) // paid:,} tokens "
               f"({total_tokens[1] // paid:,} of them cached, free)")
 
-    results_dir = Path(__file__).resolve().parent / "results"
-    results_dir.mkdir(exist_ok=True)
-    results_file = results_dir / (
-        f"{args.group}_{time.strftime('%Y%m%d-%H%M')}.json"
-    )
-    results_file.write_text(
-        json.dumps(saved_results, ensure_ascii=False, indent=1),
-        encoding="utf-8",
-    )
     print(f"Saved to tests/results/{results_file.name}")
     print("For any failure, see why with:")
     print("  docker compose logs backend --since 15m | findstr /C:\"RAG \" "

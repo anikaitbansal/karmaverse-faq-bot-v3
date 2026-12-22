@@ -17,9 +17,15 @@ One log line per question, for example:
 - tokens are "in/cached/out": sent to the AI, the part Groq already had
   cached (free, not counted against limits), and the AI's reply.
 
+Token cut, step 0 (Dec 2026): the line also says why an answer was asked
+again (retry_checks), how much earlier chat each call received
+(rewrite_history / answer_history, "messages/characters"), which PDF pages
+were sent (passages, "page:score") and how many AI requests failed.
+
 The line never contains the question or the answer. /debug/answer also
-returns the same numbers as "metrics" so the test script can print them;
-/chat leaves them out.
+returns the same numbers as "metrics" so the test script can print them,
+plus "calls_by_model", "passages_sent" and "retry" (with the rejected first
+answer); those three are never logged. /chat leaves all of it out.
 """
 
 import contextvars
@@ -46,6 +52,14 @@ class QuestionMetrics:
         self.tokens: dict[str, list[int]] = {}
         self.models: dict[str, str] = {}
         self.ai_calls = 0
+        self.failed_calls = 0
+        # Per model, because each model has its own free allowance:
+        # [requests, tokens in, cached, out].
+        self.by_model: dict[str, list[int]] = {}
+        self.stage_calls: dict[str, int] = {}
+        self.history: dict[str, tuple[int, int]] = {}
+        self.passages: list[dict] = []
+        self.retry: dict | None = None
 
     def add_time(self, stage: str, seconds: float) -> None:
         self.seconds[stage] = self.seconds.get(stage, 0.0) + seconds
@@ -86,6 +100,52 @@ def stage(name: str):
             metrics.add_time(name, time.perf_counter() - started)
 
 
+def note_history(stage_name: str, history: list[dict]) -> None:
+    """How much earlier chat an AI call is about to receive."""
+    metrics = _current.get()
+
+    if metrics is not None:
+        metrics.history[stage_name] = (
+            len(history),
+            sum(len(item["content"]) for item in history),
+        )
+
+
+def note_passages(chunks: list[dict]) -> None:
+    """Which PDF passages are sent with the answer call."""
+    metrics = _current.get()
+
+    if metrics is not None:
+        metrics.passages = [
+            {
+                "page": chunk.get("page_number"),
+                "score": round(float(chunk.get("score") or 0), 3),
+                "characters": len(chunk.get("text") or ""),
+            }
+            for chunk in chunks
+        ]
+
+
+def note_retry(checks: dict, first_answer: str) -> None:
+    """Which checks the first answer failed, and what they found."""
+    metrics = _current.get()
+
+    if metrics is not None:
+        metrics.retry = {"checks": checks, "first_answer": first_answer}
+
+
+def record_failed_call(model: str) -> None:
+    """An AI request the provider refused. It can still count against the
+    daily number of requests."""
+    metrics = _current.get()
+
+    if metrics is not None:
+        metrics.failed_calls += 1
+        metrics.by_model.setdefault(
+            model.split("/")[-1], [0, 0, 0, 0]
+        )[0] += 1
+
+
 def record_ai_call(
     schema_name: str,
     seconds: float,
@@ -100,6 +160,11 @@ def record_ai_call(
 
     stage_name = STAGE_NAMES.get(schema_name, schema_name)
     metrics.ai_calls += 1
+    metrics.stage_calls[stage_name] = metrics.stage_calls.get(stage_name, 0) + 1
+    model_totals = metrics.by_model.setdefault(
+        model.split("/")[-1] or "unknown", [0, 0, 0, 0]
+    )
+    model_totals[0] += 1
 
     if model:
         metrics.models[stage_name] = model.split("/")[-1]
@@ -111,12 +176,15 @@ def record_ai_call(
     details = getattr(usage, "prompt_tokens_details", None)
     cached = getattr(details, "cached_tokens", None) if details else None
 
-    metrics.add_tokens(
-        stage_name,
+    counts = (
         int(getattr(usage, "prompt_tokens", 0) or 0),
         int(cached or 0),
         int(getattr(usage, "completion_tokens", 0) or 0),
     )
+    metrics.add_tokens(stage_name, *counts)
+
+    for position, count in enumerate(counts, start=1):
+        model_totals[position] += count
 
 
 def summary(metrics: QuestionMetrics, result: str) -> dict:
@@ -146,7 +214,26 @@ def summary(metrics: QuestionMetrics, result: str) -> dict:
             f"{name}_model": model
             for name, model in metrics.models.items()
         },
+        **{
+            f"{name}_calls": count
+            for name, count in metrics.stage_calls.items()
+        },
+        **{
+            f"{name}_history": f"{messages}/{characters}"
+            for name, (messages, characters) in metrics.history.items()
+        },
     }
+
+    if metrics.failed_calls:
+        data["failed_calls"] = metrics.failed_calls
+
+    if metrics.passages:
+        data["passages"] = ",".join(
+            f"p{item['page']}:{item['score']:.2f}" for item in metrics.passages
+        )
+
+    if metrics.retry:
+        data["retry_checks"] = ",".join(metrics.retry["checks"])
 
     logger.warning(
         "Question metrics: %s",
@@ -156,5 +243,14 @@ def summary(metrics: QuestionMetrics, result: str) -> dict:
             for key, value in data.items()
         ),
     )
+
+    # For the test script only: too long, or too close to the user's
+    # words, for the log.
+    data["calls_by_model"] = {
+        name: dict(zip(("requests", "in", "cached", "out"), totals))
+        for name, totals in metrics.by_model.items()
+    }
+    data["passages_sent"] = metrics.passages
+    data["retry"] = metrics.retry
 
     return data

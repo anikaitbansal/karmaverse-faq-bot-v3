@@ -55,7 +55,12 @@ from pydantic import BaseModel, ValidationError
 
 from backend import ai_queue
 from backend.fake_ai import FakeClient
-from backend.metrics import queue_seconds, record_ai_call, stage
+from backend.metrics import (
+    queue_seconds,
+    record_ai_call,
+    record_failed_call,
+    stage,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -644,6 +649,7 @@ def _create_with_retries(
         except STATUS_ERRORS as error:
             full_body = str(getattr(error, "body", "") or error)
             body = full_body[:300]
+            record_failed_call(model_name)
             # "Groq error" keeps the wording the testing guide searches for.
             logger.warning(
                 "%s error: status=%s; schema=%s; model=%s; attempt=%s; body=%s",
