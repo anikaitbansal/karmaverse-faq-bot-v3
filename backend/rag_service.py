@@ -421,10 +421,28 @@ Navigation (route_ids):
   ["refer_friends"]; earning KarmaCoins ["schedule_pickup", "daily_quiz",
   "refer_friends"]; user roles, KYC, app downloads, support contacts [].
 - Navigation descriptions are not evidence.
+- approved_navigation_options:
+[approved_navigation_options]
 
 Return JSON matching the supplied schema. An answered response has a
 nonempty answer and evidence.
 """
+
+
+def answer_instructions(routes: dict) -> str:
+    """SYSTEM_PROMPT with the list of buttons filled in.
+
+    Token cut, step 2 (Dec 2026): the list never changes between
+    questions, so it belongs here, in the part of the request that comes
+    first and is always the same. The provider can then reuse it from its
+    cache; after the question and the passages it never could.
+    """
+    options = "\n".join(
+        f"  {route_id}: {description}"
+        for route_id, description in ROUTE_DESCRIPTIONS.items()
+        if route_id in routes
+    )
+    return SYSTEM_PROMPT.replace("[approved_navigation_options]", options)
 
 
 REWRITE_PROMPT = """
@@ -925,9 +943,35 @@ TRAILING_UNIT = re.compile(
 )
 
 
+# The model sometimes joins two exact sentences of one passage with "..."
+# (comparable_text turns the single character into three dots too).
+SKIPPED_TEXT = re.compile(r"\s*(?:\[\s*\.{3,}\s*\]|\.{3,})\s*")
+
+
+def joined_quote_found_in(quote: str, passage_text: str) -> bool:
+    """A quote with "..." in it: every part must be in the passage word for
+    word, in the same order (token cut, step 1, Dec 2026). The model may
+    give the same parts as separate quotes, so this is as strict."""
+    if not SKIPPED_TEXT.search(quote):
+        return False
+
+    parts = [part for part in SKIPPED_TEXT.split(quote) if part]
+    position = 0
+
+    for part in parts:
+        found = passage_text.find(part, position)
+
+        if len(part) < 10 or found < 0:
+            return False
+
+        position = found + len(part)
+
+    return bool(parts)
+
+
 def quote_found_in(quote: str, passage_text: str) -> bool:
     """quote and passage_text are both in comparable_text form."""
-    if quote in passage_text:
+    if quote in passage_text or joined_quote_found_in(quote, passage_text):
         return True
 
     match = TRAILING_UNIT.search(quote)
@@ -1064,6 +1108,19 @@ def build_citations(
         )
 
     return citations
+
+
+# Asking what the pickup itself costs. "How much does the waste pickup cost?"
+# can miss the FAQ page that says it is free (seen 22 Dec 2026), so that
+# wording is searched too. No AI call. Questions about coins are left out:
+# there "free" and "pay" mean something else.
+PICKUP_COST = re.compile(
+    r"^(?=.*\bpick-?\s?ups?\b)"
+    r"(?=.*\b(?:costs?|prices?|charges?|charged|fees?|pay|paid|free)\b)"
+    r"(?!.*\bcoins?\b)(?!.*karmacoin)",
+    re.IGNORECASE | re.DOTALL,
+)
+PICKUP_COST_SEARCH = "Is the waste pickup free?"
 
 
 def split_questions(text: str) -> list[str]:
@@ -1330,12 +1387,19 @@ def _answer_from_active_pdf(
 
             return saved
 
+    metrics.note_resolved_question(standalone_question)
     sub_questions = split_questions(standalone_question)
+    extra_searches = (
+        [PICKUP_COST_SEARCH]
+        if len(sub_questions) == 1 and PICKUP_COST.search(standalone_question)
+        else []
+    )
 
     with metrics.stage("search"):
         retrieval = retrieve_for_questions(
             (sub_questions if len(sub_questions) > 1 else [])
-            + [standalone_question, question],
+            + [standalone_question, question]
+            + extra_searches,
             limit=(
                 MAX_SOURCE_PASSAGES + 1
                 if len(sub_questions) > 1
@@ -1405,22 +1469,13 @@ def _answer_from_active_pdf(
 
     routes = load_navigation_routes()
 
-    approved_navigation_options = [
-        {
-            "route_id": route_id,
-            "description": description,
-        }
-        for route_id, description
-        in ROUTE_DESCRIPTIONS.items()
-        if route_id in routes
-    ]
+    instructions = answer_instructions(routes)
 
     answer_payload = {
         "question": hide_amounts(question),
         "resolved_question": hide_amounts(standalone_question),
         "recent_conversation": usable_history,
         "source_passages": source_passages,
-        "approved_navigation_options": approved_navigation_options,
     }
 
     metrics.note_history("answer", usable_history)
@@ -1441,7 +1496,7 @@ def _answer_from_active_pdf(
 
     try:
         generated = call_structured(
-            SYSTEM_PROMPT,
+            instructions,
             answer_payload,
             GeneratedAnswer,
             "grounded_pdf_answer",
@@ -1471,6 +1526,19 @@ def _answer_from_active_pdf(
             and missing_item is not None
             and "not listed by name" not in generated.answer.lower()
         )
+
+        # Token cut, step 1 (Dec 2026): when the answer names the category
+        # ("is classified under other textiles"), fix_classified_wording
+        # below turns it into "is not listed by name ... closest category",
+        # so it isn't worth asking the model again.
+        if not_told_unlisted and "not listed by name" in fix_classified_wording(
+            generated.answer, passages_text
+        ).lower():
+            logger.warning(
+                "Answer didn't say %r is not listed by name; fixed in code",
+                missing_item,
+            )
+            not_told_unlisted = False
 
         # The model sometimes multiplies anyway (for example 5.2 kg x 100),
         # or copies a bare rate line without "per kg". Ask once more with a
@@ -1566,7 +1634,7 @@ def _answer_from_active_pdf(
             )
             answer_payload["correction"] = " ".join(corrections)
             generated = call_structured(
-                SYSTEM_PROMPT,
+                instructions,
                 answer_payload,
                 GeneratedAnswer,
                 "grounded_pdf_answer",

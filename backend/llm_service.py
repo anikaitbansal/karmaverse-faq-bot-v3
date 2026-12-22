@@ -75,6 +75,14 @@ DEFAULT_STT_MODEL = "whisper-large-v3"
 # left for answers. Set REWRITE_MODEL=same to use the chat model for both.
 DEFAULT_REWRITE_MODEL = "openai/gpt-oss-20b"
 
+# The longest reply an AI call may write, thinking included. Token cut,
+# step 4 (Dec 2026): 1,024 on gpt-oss models, so a runaway reply can't use
+# up the day's quota. The longest real one in 166 saved answers was 562.
+# Other models keep the old limit: some think much longer before they
+# answer, and a reply that is cut off can't be used.
+MAX_REPLY_TOKENS = 4096
+MAX_REPLY_TOKENS_GPT_OSS = 1024
+
 OFF_WORDS = ("off", "none", "no", "false", "default")
 
 # Both SDKs are generated from the same template, so their error classes
@@ -453,10 +461,14 @@ def _build_request(
         "response_format": response_format,
     }
 
+    reply_limit = (
+        MAX_REPLY_TOKENS_GPT_OSS if "gpt-oss" in model_name
+        else MAX_REPLY_TOKENS
+    )
     if has_learned(settings, "max_tokens"):
-        request["max_tokens"] = 4096
+        request["max_tokens"] = reply_limit
     else:
-        request["max_completion_tokens"] = 4096
+        request["max_completion_tokens"] = reply_limit
         sent.add("max_completion_tokens")
 
     temperature = role_option(role, "TEMPERATURE")
@@ -588,6 +600,13 @@ def call_structured(
     choice = completion.choices[0]
 
     if choice.finish_reason != "stop":
+        logger.warning(
+            "AI reply cut off: model=%s; schema=%s; finish_reason=%s "
+            "(\"length\" means it reached the reply limit)",
+            model_name,
+            schema_name,
+            choice.finish_reason,
+        )
         raise InvalidGeneratedAnswerError(
             "The model response was incomplete."
         )

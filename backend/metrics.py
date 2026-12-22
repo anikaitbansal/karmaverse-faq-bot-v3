@@ -24,8 +24,8 @@ were sent (passages, "page:score") and how many AI requests failed.
 
 The line never contains the question or the answer. /debug/answer also
 returns the same numbers as "metrics" so the test script can print them,
-plus "calls_by_model", "passages_sent" and "retry" (with the rejected first
-answer); those three are never logged. /chat leaves all of it out.
+plus "calls_by_model", "passages_sent", "resolved_question" and "retry"
+(with the rejected first answer); those are never in this line. /chat leaves all of it out.
 """
 
 import contextvars
@@ -60,6 +60,7 @@ class QuestionMetrics:
         self.history: dict[str, tuple[int, int]] = {}
         self.passages: list[dict] = []
         self.retry: dict | None = None
+        self.resolved_question = ""
 
     def add_time(self, stage: str, seconds: float) -> None:
         self.seconds[stage] = self.seconds.get(stage, 0.0) + seconds
@@ -109,6 +110,14 @@ def note_history(stage_name: str, history: list[dict]) -> None:
             len(history),
             sum(len(item["content"]) for item in history),
         )
+
+
+def note_resolved_question(question: str) -> None:
+    """The stand-alone question the rewrite step wrote."""
+    metrics = _current.get()
+
+    if metrics is not None:
+        metrics.resolved_question = question
 
 
 def note_passages(chunks: list[dict]) -> None:
@@ -252,5 +261,6 @@ def summary(metrics: QuestionMetrics, result: str) -> dict:
     }
     data["passages_sent"] = metrics.passages
     data["retry"] = metrics.retry
+    data["resolved_question"] = metrics.resolved_question
 
     return data
