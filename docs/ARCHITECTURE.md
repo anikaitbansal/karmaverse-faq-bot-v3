@@ -69,7 +69,7 @@ Saved state:
 1. **Check the request:** the question length, that a PDF is active, and that the history belongs to the active PDF (otherwise the history is ignored).
    - **Small talk first:** if the whole message is a greeting or small talk ("hi", "how are you?", "thanks", "bye", "ok", "cool", "theek hai", "no thanks"), `backend/small_talk.py` returns a fixed friendly reply straight away (status `answered`, no buttons). No PDF search and no Groq call. A greeting mixed with a real question goes through the normal steps below.
    - **Saved answer, level 1** (`/chat` only, `backend/saved_answers.py`): if this is the first question in the chat and exactly the same question (ignoring capitals, punctuation and extra spaces) was answered well in the last 24 hours, that answer is returned. No Groq call.
-2. **Groq call 1, rewrite** (on `gpt-oss-20b` since M4 step 3B, set by the `REWRITE_` lines; if it is busy, out of quota or wrongly set up, the main model does it): turn the latest message into one clear, standalone search question. It uses the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). It also:
+2. **Groq call 1, rewrite** (on `gpt-oss-20b` since M4 step 3B, set by the `REWRITE_` lines; if it is busy, out of quota or wrongly set up, the main model does it): turn the latest message into one clear, standalone search question. It uses the last 6 messages of the conversation to resolve "it" or "them", fixes typos, translates Hindi or Hinglish, and maps casual words to KarmaVerse terms (for example "coins" becomes "KarmaCoins", "trash" becomes "waste pickup"). It also:
    - sorts money questions into item value, coin value, cash-out or balance;
    - turns number words into digits ("dedh kilo" becomes 1.5 kg);
    - adds a category hint for items the PDF may not name ("old oven" gets "search hint: large appliances").
@@ -77,9 +77,9 @@ Saved state:
    The user's amounts ("5.2 kg", "500 coins") are hidden from the answer step, so the AI can't multiply them. If the message is not something a KarmaVerse user would ask (TV dialogue picked up by the mic, news, unrelated topics), the rewrite returns `OFF_TOPIC` and the bot gives the fallback reply straight away, with no search. If this step fails, the bot searches with the user's own words.
 
    **Saved answer, level 2** (`/chat` only): if exactly this rewritten question was answered well in the last 24 hours, that answer is returned, saving the answer call. Not for item rates (questions with a search hint). A first question that matches here is also saved at level 1 for its own wording.
-3. **Search the PDF:** both the rewritten question and the original are turned into vectors and searched in Qdrant, filtered to the active PDF only. The best 5 pieces are kept (6 when the message holds several questions). A question about what the pickup costs is also searched as "Is the waste pickup free?".
-4. **Match check:** pieces scoring below `RAG_MIN_SCORE` (default 0.50) are dropped. If none are left, the bot gives the fallback reply.
-5. **Groq call 2, answer:** the model gets the fixed instructions with the list of allowed buttons, then the question, the recent conversation and the PDF pieces. What never changes comes first, so the provider can reuse it from its cache. It must return structured JSON: an answer, exact quotes from the pieces as evidence, and up to 3 button IDs, or "fallback" if the pieces don't answer the question.
+3. **Search the PDF:** both the rewritten question and the original are turned into vectors and searched in Qdrant, filtered to the active PDF only. A keyword search (`backend/keyword_search.py`, BM25, about 2 ms, no AI) looks for the same question by exact words. The best 2 pieces by meaning and the best 1 by keywords are kept (2 per question when the message holds several). For an item with a category hint, the keyword search uses the hint ("textiles"). A small leftover piece that only repeats the page before it is skipped. A question about what the pickup costs is also searched as "Is the waste pickup free?".
+4. **Match check:** pieces scoring below `RAG_MIN_SCORE` (default 0.50) are dropped. A piece found only by keywords has no score and stays if at least one other piece passes. If none pass, the bot gives the fallback reply.
+5. **Groq call 2, answer:** the model gets the fixed instructions with the list of allowed buttons, then the question and the PDF pieces. It gets no earlier chat (only the last 6 messages if the rewrite failed). What never changes comes first, so the provider can reuse it from its cache. It must return structured JSON: an answer, exact quotes from the pieces as evidence, and up to 3 button IDs, or "fallback" if the pieces don't answer the question.
 6. **Verify:** the answer is rejected (and replaced with the fallback) if it is empty or too long, contains a web link, or has no evidence.
    - **Every quote and every number** (M3 item 7, `evidence_problems`): every evidence quote must be found word for word in the PDF pieces, and every number in the answer must appear in a found quote or the question (list numbering ignored).
    - **One retry with a correction:** the answer is sent back to the model once, listing every problem found, if:
@@ -297,11 +297,12 @@ Main limits in the code:
 | Limit | Value | Where |
 |---|---|---|
 | Question length | 500 characters | `schemas.py`, `frontend/app.py` |
-| History sent | last 20 messages, max 12,000 characters (the backend refuses more) | `frontend/app.py`, `schemas.py`, `rag_service.py` |
+| History sent to the backend | last 20 messages, max 12,000 characters (the backend refuses more) | `frontend/app.py`, `schemas.py`, `rag_service.py` |
 | Request size | 128 KB (PDF upload 11 MB, voice 2 MB) | `main.py` |
 | Per user | 1 question at a time; 2 s gap; 6 questions and 6 recordings a minute; 30 questions a day (typed and spoken together); 45 recordings a day | `limits.py`, `.env` |
 | Saved answers | 24 hours | `saved_answers.py` |
-| PDF pieces given to the model | 5 | `MAX_SOURCE_PASSAGES` |
+| Earlier chat given to the AI | rewrite: last 6 messages; answer: none, or the same 6 if the rewrite failed | `CHAT_MESSAGES_FOR_AI` in `rag_service.py` |
+| PDF pieces given to the model | 3 (2 per question when there are several) | `MAX_SOURCE_PASSAGES`, `PASSAGES_PER_QUESTION` |
 | Buttons per answer | 3 | `MAX_NAVIGATION_ACTIONS` |
 | Longest AI reply | 1,024 tokens on gpt-oss models, 4,096 on others | `MAX_REPLY_TOKENS` in `llm_service.py` |
 | AI request (answers, rewrite) | 60 s timeout, 3 automatic retries (rewrite model: 1, then the main model) | `call_structured` |
