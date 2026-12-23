@@ -47,7 +47,7 @@ Branch `token-cut`, made from `main` at `82598b0`. Nothing is pushed.
 
 | Milestone | Status |
 |---|---|
-| 1. Token cut | In progress: Steps 0-6 and Step 7 part 1 (ready answers) done; part 2 (tap menu) built, being tested |
+| 1. Token cut | In progress: Steps 0-6 and Step 7 part 1 (ready answers) done; part 2 (tap menu) done; four last fixes being tested |
 | 2. Inconsistencies | Not started |
 | 3. Metrics | Not started |
 | 4. Integration | Not now. Stop after milestone 3 |
@@ -93,18 +93,26 @@ The list, the menu and the matching rules are approved by Anikait (23 Dec 2026).
 - Results: 110 of 156 test questions answered without the AI, 0 of 349 wrong. The one wrong answer in the last run ("where is my agent from") was fixed afterwards.
 - `tests/load_test.py` is not affected: it adds a tag to every question, so they still go to the AI.
 
-**Part 2, tap menu on the chat screen: built, being tested by Anikait.** The menu is in `data/ready_answers.json` ("menu"), sent by `GET /menu`, and a tap is answered by `POST /menu/answer`, without the AI. The screen part is in `frontend/app.py` (`render_menu`).
+**Part 2, tap menu on the chat screen: done** (`3e4bfda`). The menu is in `data/ready_answers.json` ("menu"), sent by `GET /menu`, and a tap is answered by `POST /menu/answer`, without the AI. The screen part is in `frontend/app.py` (`render_menu`).
 - A tap also gives the 12 "tap only" answers.
 - Taps don't count towards the 30 questions a day (decided 23 Dec 2026); at most 30 taps a minute (`USER_TAPS_PER_MINUTE`).
 - "Coins for an item" asks the user to type the item, and the AI answers.
 - Tapped questions stay in the chat as context, so a typed follow-up is understood.
 - A menu question that isn't in the active PDF is hidden.
 
-**After that:** one full run of all 7 test groups (label `step7`) to close milestone 1. Then Anikait and the testers try the bot.
+**Final full run (label `step7`, commit `d951653`):** 53 of 53 main questions passed, 4,744 tokens per question answered by the AI. With ready answers the average is about 2,500 (estimate). In longchat 2 of 4 passed: "going back to the first thing i asked" is expected to fail.
+
+**Four fixes after that run (in the code, still to be tested with the real AI, label `final`, groups `items` and `longchat`):**
+- Unlisted items: if the answer names the category in any words, the code adds "is not listed by name" (`names_category`), so no second AI call.
+- `add_agent_note`: unlisted items end with "The pickup agent confirms the category and condition at pickup."; all other item coin answers end with "The pickup agent will verify the condition at pickup." (decided by Anikait). Written by code, not by the AI and not in the PDF.
+- Buttons: if none of the AI's buttons fits the question, the ones the answer mentions are tried.
+- A page chosen by the keyword search is not dropped for a low meaning score.
+
+When these pass, milestone 1 is finished.
 
 ### Then: milestone 2, inconsistencies
 
-Talk each one through before coding. Order: C8 (default model in code should be 120b), C9 ("yes" after "Anything else?"), C5 (voice allowance counted too early), agent note wording ("category and condition"), D1-D23 (docs), C3, C4, C2, C1, C6, C7. Details are in the inconsistencies doc and in `claude/faq-bot-milestones-1-3-prompt.md` in his claude.ai Project.
+Talk each one through before coding. Order: C8 (default model in code should be 120b), C9 ("yes" after "Anything else?"), C5 (voice allowance counted too early), D1-D23 (docs), C3, C4, C2, C1, C6, C7. Details are in the inconsistencies doc and in `claude/faq-bot-milestones-1-3-prompt.md` in his claude.ai Project.
 
 ### Then: milestone 3, metrics
 

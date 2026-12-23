@@ -92,7 +92,8 @@ Saved state:
      A quote that joins exact sentences of one piece with "..." is accepted when every part is found word for word, in order.
 
      If a quote or a number still fails after the retry, the reply is the fallback (`unverified_evidence` / `unproven_numbers`).
-   - **Unlisted items:** wording such as "is classified as" is rewritten in code to "is not listed by name… the closest category is…", with "The pickup agent confirms the category at pickup."
+   - **Unlisted items:** wording such as "is classified as" is rewritten in code to "is not listed by name… the closest category is…", with "The pickup agent confirms the category and condition at pickup." If the answer names the category in other words, the code adds "is not listed by name" itself, without a second AI call.
+   - **Item coins:** every other answer that gives an item's coins ends with "The pickup agent will verify the condition at pickup." The code adds both lines (`add_agent_note`), so they cost no tokens.
 7. **Buttons:** the button IDs the model chose are turned into labels and links from `data/navigation_routes.json`. If the model chose none, buttons are added for destinations the answer itself mentions (for example "daily quiz"). Max 3.
 8. **Finishing touch** (`backend/answer_style.py`): after every check has passed, one topic emoji is added at the start (for example 🪙 coins, 🚚 pickups, 💰 wallet, 🎯 quiz, 🎁 referrals, 📞 support) and streak tier lines get their medal (🥉 Bronze to 👑 Royal). Only objects and symbols, never faces. Small-talk replies have their own (👋, 🌱, 🌿).
 9. **Reply:** `{status, answer, speech, navigation, active_document_id}`. `speech` is the ready-to-read version of the answer (`speech_text` in `backend/voice_service.py`):
