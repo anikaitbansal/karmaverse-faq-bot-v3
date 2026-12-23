@@ -225,7 +225,14 @@ def clear_saved_answers() -> None:
 
 def saved_answer_stats() -> dict:
     day = today()
-    names = ("saved_level_1", "saved_level_2", "reused_level_1", "reused_level_2")
+    names = (
+        "saved_level_1",
+        "saved_level_2",
+        "reused_level_1",
+        "reused_level_2",
+        # Sent from the FAQ without the AI (backend/ready_answers.py).
+        "ready_answer",
+    )
 
     return {
         "date": day,

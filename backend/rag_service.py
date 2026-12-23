@@ -20,6 +20,7 @@ from backend.llm_service import (
 )
 from backend.answer_style import style_answer
 from backend.keyword_search import is_leftover, keyword_chunks
+from backend.ready_answers import find_ready_answer, with_contact_line
 from backend.retrieval_service import retrieve_chunks
 from backend.saved_answers import (
     find_saved_answer,
@@ -699,6 +700,40 @@ def fallback(
         "navigation": [],
         "active_document_id": active_id,
         "reason": reason,
+    }
+
+
+def ready_answer_result(entry: dict, active_id: str) -> dict:
+    """The reply for a ready answer (token cut, step 7): the FAQ text, with
+    the usual emoji and page buttons."""
+    routes = load_navigation_routes()
+    answer = with_contact_line(entry["answer"], SUPPORT_EMAIL, SUPPORT_PHONE)
+
+    if entry["buttons"] is None:
+        navigation = build_navigation(
+            [], answer, routes, question=entry["question"]
+        )
+        navigation = add_wallet_button_for_coin_values(
+            navigation, answer, routes
+        )
+    else:
+        navigation = [
+            {
+                "route_id": route_id,
+                "label": routes[route_id]["label"],
+                "url": routes[route_id]["url"],
+            }
+            for route_id in entry["buttons"]
+            if route_id in routes
+        ]
+
+    return {
+        "status": "answered",
+        "answer": style_answer(answer, entry["question"]),
+        "citations": [],
+        "navigation": navigation,
+        "active_document_id": active_id,
+        "reason": "ready_answer",
     }
 
 
@@ -1416,6 +1451,14 @@ def _answer_from_active_pdf(
     reuse_allowed = use_saved_answers and not has_personal_details(question)
     first_question = not usable_history
     level_1_text = tidy_question(question)
+
+    # Token cut, step 7: the first question in a chat clearly matches a FAQ
+    # question, so its answer is sent from the PDF. No Groq call at all.
+    if reuse_allowed and first_question:
+        entry = find_ready_answer(question, current_document_id)
+
+        if entry:
+            return ready_answer_result(entry, current_document_id)
 
     # Level 1: the first question in a chat, asked word for word before.
     # No Groq call at all.

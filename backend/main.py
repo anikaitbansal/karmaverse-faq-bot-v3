@@ -50,6 +50,7 @@ from backend.schemas import (
 )
 from backend.vector_store import index_pdf_document
 from backend.embedding_service import load_in_background
+from backend import ready_answers
 from backend.voice_service import (
     MAX_AUDIO_BYTES,
     VoiceError,
@@ -118,6 +119,7 @@ async def lifespan(_app):
     # Load the search model now, in the background, instead of during the
     # first questions (M4 step 6).
     load_in_background()
+    ready_answers.load_in_background()
     yield
 
 
