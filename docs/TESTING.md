@@ -174,6 +174,14 @@ Expected: a follow-up asked in the same chat may still take the normal time, bec
 - **Quota used up:** you should get the "busy" message with the support contact (see section 1).
 - Failed questions should not confuse later answers: after an error, ask a normal question and it should be answered normally.
 
+### 2.12 Tap menu (no quota used)
+
+1. Click **New chat**. Five buttons appear: Pickups, Coins & Wallet, Quiz, Refer a friend, Something else.
+2. Tap a topic, then a question. The answer appears almost instantly and the menu stays open below it. **Back** goes up one level.
+3. Tap **Pickups**, then **Coins for an item**, and type an item ("old laptop"). This one uses the AI.
+4. After a typed question the menu closes. **Menu** opens it again.
+5. Tap a question, then type a follow-up ("how long does that take?"). The bot should know what "that" is.
+
 ---
 
 ## 3. Automatic test script

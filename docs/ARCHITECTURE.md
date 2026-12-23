@@ -224,6 +224,8 @@ Interactive docs: http://localhost:8000/docs
 | `DELETE /saved-answers` | Admin key. Clear all saved answers |
 | `GET /debug/models` | Testing only (`DEBUG_ROUTES=true`, otherwise 404): the provider and model of each AI job, read from `.env` (keys are never shown, only whether one is set) |
 | `POST /debug/retrieve` | Testing only (`DEBUG_ROUTES=true`, otherwise 404): raw search results for a question |
+| `GET /menu` | The tap menu shown at the start of a chat: topics and their FAQ questions, from `data/ready_answers.json`. Questions missing from the active PDF are left out |
+| `POST /menu/answer` | The answer to a tapped menu question (`question` exactly as `GET /menu` gave it, and `user_id`), in the same shape as `/chat`. No AI. Not counted in the daily questions; at most 30 a minute per user |
 | `POST /debug/answer` | Testing only (`DEBUG_ROUTES=true`, otherwise 404): the full answer including quotes and the fallback reason; never uses saved answers |
 
 **Admin key:** send the `X-Admin-Key` header with the `ADMIN_KEY` value from `.env` (compared in constant time). Missing or wrong: 401. `ADMIN_KEY` not set: 403, so these routes are off.

@@ -47,7 +47,7 @@ Branch `token-cut`, made from `main` at `82598b0`. Nothing is pushed.
 
 | Milestone | Status |
 |---|---|
-| 1. Token cut | In progress: Steps 0-6 and Step 7 part 1 (ready answers) done; Step 7 part 2 (tap menu) left |
+| 1. Token cut | In progress: Steps 0-6 and Step 7 part 1 (ready answers) done; part 2 (tap menu) built, being tested |
 | 2. Inconsistencies | Not started |
 | 3. Metrics | Not started |
 | 4. Integration | Not now. Stop after milestone 3 |
@@ -93,7 +93,14 @@ The list, the menu and the matching rules are approved by Anikait (23 Dec 2026).
 - Results: 110 of 156 test questions answered without the AI, 0 of 349 wrong. The one wrong answer in the last run ("where is my agent from") was fixed afterwards.
 - `tests/load_test.py` is not affected: it adds a tag to every question, so they still go to the AI.
 
-**Part 2, tap menu on the Streamlit screen: next, not started.** A tap also gives the 12 "tap only" answers. Explain the plan to Anikait first. Ask him: do taps count towards the 30 questions a day?
+**Part 2, tap menu on the chat screen: built, being tested by Anikait.** The menu is in `data/ready_answers.json` ("menu"), sent by `GET /menu`, and a tap is answered by `POST /menu/answer`, without the AI. The screen part is in `frontend/app.py` (`render_menu`).
+- A tap also gives the 12 "tap only" answers.
+- Taps don't count towards the 30 questions a day (decided 23 Dec 2026); at most 30 taps a minute (`USER_TAPS_PER_MINUTE`).
+- "Coins for an item" asks the user to type the item, and the AI answers.
+- Tapped questions stay in the chat as context, so a typed follow-up is understood.
+- A menu question that isn't in the active PDF is hidden.
+
+**After that:** one full run of all 7 test groups (label `step7`) to close milestone 1. Then Anikait and the testers try the bot.
 
 ### Then: milestone 2, inconsistencies
 
