@@ -47,8 +47,8 @@ Branch `token-cut`, made from `main` at `82598b0`. Nothing is pushed.
 
 | Milestone | Status |
 |---|---|
-| 1. Token cut | In progress: Steps 0-6 and Step 7 part 1 (ready answers) done; part 2 (tap menu) done; four last fixes being tested |
-| 2. Inconsistencies | Not started |
+| 1. Token cut | **Finished** (23 Dec 2026) |
+| 2. Inconsistencies | Next: talk through C8 first |
 | 3. Metrics | Not started |
 | 4. Integration | Not now. Stop after milestone 3 |
 
@@ -102,13 +102,13 @@ The list, the menu and the matching rules are approved by Anikait (23 Dec 2026).
 
 **Final full run (label `step7`, commit `d951653`):** 53 of 53 main questions passed, 4,744 tokens per question answered by the AI. With ready answers the average is about 2,500 (estimate). In longchat 2 of 4 passed: "going back to the first thing i asked" is expected to fail.
 
-**Four fixes after that run (in the code, still to be tested with the real AI, label `final`, groups `items` and `longchat`):**
+**Four fixes after that run, tested (label `final`, commit `f0a1882`): items 7/7, longchat 3/4, no second AI calls.**
 - Unlisted items: if the answer names the category in any words, the code adds "is not listed by name" (`names_category`), so no second AI call.
 - `add_agent_note`: unlisted items end with "The pickup agent confirms the category and condition at pickup."; all other item coin answers end with "The pickup agent will verify the condition at pickup." (decided by Anikait). Written by code, not by the AI and not in the PDF.
 - Buttons: if none of the AI's buttons fits the question, the ones the answer mentions are tried.
 - A page chosen by the keyword search is not dropped for a low meaning score.
 
-When these pass, milestone 1 is finished.
+Final estimate for all 53 main questions: about 4,600 tokens when the AI answers, about 2,300 on average with ready answers (5,163 at the start).
 
 ### Then: milestone 2, inconsistencies
 
