@@ -153,7 +153,7 @@ The admin key: in http://localhost:8000/docs, **POST /documents/{document_id}/ac
 
 ### 2.10 Saved answers (M3)
 
-1. Click **New chat** (or refresh), ask "How do I redeem my karma coins?". It answers normally.
+1. Click **New chat** (or refresh), ask "how much for 1 kg of newspaper". It answers normally. (Many common questions get a ready answer from the FAQ instead, without the AI; those count as `ready_answer`, not as saved answers.)
 2. Refresh, and type exactly the same question (capitals and punctuation may differ). The answer should appear almost instantly.
 3. Check the counts with your admin key:
    ```powershell
@@ -224,6 +224,7 @@ docker compose exec backend python tests/check_voice_recordings.py
 docker compose --profile loadtest stop loadtest-backend
 ```
 
+- **`check_ready_answers.py`** checks the answers sent without the AI: 156 questions that may get one and 193 that must go to the AI. It uses no Groq quota. Run it after changing `backend/ready_answers.py`, `data/ready_answers.json` or the FAQ PDF. Any line starting with WRONG must be fixed; a question that goes to the AI is fine.
 - **`load_test.py`** sends real FAQ questions through `/chat` as different test users: 10, 25, 50 and 100 people at the same moment. For each round it shows how many were answered, refused or failed, the typical, 95% and slowest wait, and answers per minute. Every question is new, so no saved answer is reused (the worst case). The pretend AI takes 0.8-1.6 s per call, so about 2.4 s is the fastest possible answer. Results are saved in `tests/results/load_<date-time>.json`.
 - **`check_voice_recordings.py`** sends ten made-up recordings: not audio, a broken WAV, too short, silence, very quiet hiss, low hum, too long, too big, a steady beep and loud hiss. The first eight must be refused with the right code before speech to text. The beep and loud hiss get past the speech detector (also at `VOICE_VAD_LEVEL=3`), so with real Whisper each would cost one voice request.
 - The pretend AI only works while `DEBUG_ROUTES=true`, and both scripts refuse to run against a backend whose AI is real.

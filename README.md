@@ -202,6 +202,7 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | `frontend/app.py` | The chat screen (Streamlit) |
 | `data/navigation_routes.json` | The pages the bot's buttons can open, with their labels and paths |
 | `tests/check_vague_questions.py` | Test script that asks the bot a set of questions and reports pass or fail |
+| `tests/check_ready_answers.py` | Checks the answers sent without the AI; uses no quota |
 | `.streamlit/config.toml` | Chat screen theme settings |
 | `docker-compose.yml`, `Dockerfile`, `requirements.txt` | How Docker builds and runs the four parts |
 | `.env.example` | Template for your `.env` settings file |

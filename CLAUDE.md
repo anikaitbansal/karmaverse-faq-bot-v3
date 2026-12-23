@@ -47,7 +47,7 @@ Branch `token-cut`, made from `main` at `82598b0`. Nothing is pushed.
 
 | Milestone | Status |
 |---|---|
-| 1. Token cut | In progress: Steps 0-6 and two fixes done and tested, Step 7 left |
+| 1. Token cut | In progress: Steps 0-6 and Step 7 part 1 (ready answers) done; Step 7 part 2 (tap menu) left |
 | 2. Inconsistencies | Not started |
 | 3. Metrics | Not started |
 | 4. Integration | Not now. Stop after milestone 3 |
@@ -82,19 +82,18 @@ Known and accepted:
 
 Two fixes, tested on the `items` group only (label `fixes`, commit `7dbd285`): 7/7 passed, 5,514 -> 4,675 tokens per question, no second AI calls. Not a full run: together with the table above that works out to 52 of 53 passed, about 4,600 tokens per question and about 71 questions a day with no caching.
 
-### Next: Step 7, answers without the AI
+### Step 7: answers without the AI
 
-Three parts that share one list of answers Anikait approves:
-- **Tap menu (decision tree)** at the start of a chat: Pickups, Coins & Wallet, Quiz, Refer a friend, Something else. Built on the Streamlit screen first.
-- **Ready answers matched by meaning**, with the bot's own search model.
-- **Keyword check**, only as a safety check on the match.
+The list, the menu and the matching rules are approved by Anikait (23 Dec 2026). The full list and menu are in the FAQ bot (v3) doc, section "Step 7: the question list and tap menu".
 
-Decided: the full PDF stays, and Step 7 is a shortcut in front of it. If there is no clear match, the AI answers as today. Item prices, follow-ups and unclear questions always go to the AI. First questions only; never with personal details or trouble words ("not", "nahi", "why", "failed").
+**Part 1, ready answers for typed questions: built and tested.** `backend/ready_answers.py`, `data/ready_answers.json`, `tests/check_ready_answers.py`.
+- Answers come from the active PDF, word for word. Of the 93 questions: 76 ready, 12 only when tapped, 5 (item prices) always AI.
+- Used by `/chat` only, for the first question of a chat. `/debug/answer` never uses it, so the test groups still test the AI.
+- Limits: `MIN_SCORE` 0.90, `MIN_GAP` 0.04. Keep them strict: a wrong ready answer is worse than using the AI.
+- Results: 110 of 156 test questions answered without the AI, 0 of 349 wrong. The one wrong answer in the last run ("where is my agent from") was fixed afterwards.
+- `tests/load_test.py` is not affected: it adds a tag to every question, so they still go to the AI.
 
-Not decided yet, ask him:
-- Read the ready answers from the active PDF (suggested: a new PDF then updates them) or keep a separate list?
-- He reviews a list of all 93 questions marked "ready answer" or "AI".
-- Matching with a small second Qdrant collection (no new package) or the semantic-router package?
+**Part 2, tap menu on the Streamlit screen: next, not started.** A tap also gives the 12 "tap only" answers. Explain the plan to Anikait first. Ask him: do taps count towards the 30 questions a day?
 
 ### Then: milestone 2, inconsistencies
 
@@ -125,6 +124,12 @@ docker compose exec backend python tests/compare_results.py step6 fixes
 ```
 
 Results are saved in `tests/results/` (not in git). Labels used so far: `step0`, `step124`, `step6`.
+
+Check the ready answers (no Groq quota; run it after any change to `ready_answers.py`, `ready_answers.json` or the PDF):
+
+```powershell
+docker compose exec backend python tests/check_ready_answers.py
+```
 
 See why a question failed:
 
