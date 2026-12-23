@@ -232,6 +232,7 @@ def saved_answer_stats() -> dict:
         "reused_level_2",
         # Sent from the FAQ without the AI (backend/ready_answers.py).
         "ready_answer",
+        "menu_tap",
     )
 
     return {

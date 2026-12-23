@@ -62,6 +62,7 @@ ROUTES = {
 }
 
 WELCOME = "Hi there! 👋 How can I help you today?"
+MENU_HINT = "Choose a topic, or type your question below."
 
 
 # ------------------------------------------------------------------
@@ -152,6 +153,9 @@ def reset_conversation():
     st.session_state.pending = None
     st.session_state.pending_audio = None
     st.session_state.toast = None
+    # The tap menu: open at the start of a chat, at its first level.
+    st.session_state.menu_open = True
+    st.session_state.menu_path = []
 
 
 def start_new_chat():
@@ -173,6 +177,8 @@ for name, default in (
     ("ui_event", None),
     ("ui_event_id", 0),
     ("ui_speak", None),
+    ("menu_open", True),
+    ("menu_path", []),
 ):
     if name not in st.session_state:
         st.session_state[name] = default
@@ -813,6 +819,47 @@ html, body {
 [class*="st-key-kv_answer_actions_"]
 [data-testid="stLinkButton"] a[aria-disabled="true"] {
     opacity: .55;
+}
+
+/* The tap menu */
+
+.st-key-kv_menu {
+    background: var(--kv-panel);
+    border: 1px solid var(--kv-panel-border);
+    border-radius: 20px;
+    padding: 14px 16px 16px;
+    box-shadow: var(--kv-shadow);
+}
+
+.kv-menu-title {
+    color: var(--kv-muted);
+    font-size: .88rem;
+    font-weight: 650;
+    padding-bottom: 4px;
+}
+
+.stApp .st-key-kv_menu [class*="st-key-kv_menu_item_"] button {
+    background: var(--kv-row-bg);
+    border: 1.5px solid var(--kv-row-border);
+    font-weight: 650;
+    min-height: 42px;
+    padding: 0 16px;
+    justify-content: flex-start;
+    border-radius: 14px;
+}
+
+.stApp .st-key-kv_menu [class*="st-key-kv_menu_item_"] button > div {
+    justify-content: flex-start;
+}
+
+.stApp .st-key-kv_menu [class*="st-key-kv_menu_item_"] button:hover {
+    border-color: var(--kv-accent);
+}
+
+.stApp .st-key-kv_menu button:focus-visible,
+.stApp .st-key-kv_menu_open button:focus-visible {
+    outline: 3px solid var(--kv-input-focus);
+    outline-offset: 2px;
 }
 
 /* Notices and loading */
@@ -1532,6 +1579,185 @@ def add_message(
             "voice": voice,
         }
     )
+
+
+# ------------------------------------------------------------------
+# Tap menu (token cut, step 7): ready answers, no AI
+# ------------------------------------------------------------------
+
+@st.cache_data(ttl=30, show_spinner=False)
+def load_menu():
+    """The menu from the backend; empty (not shown) if it can't be read."""
+    try:
+        response = requests.get(f"{API_URL}/menu", timeout=(3, 8))
+        response.raise_for_status()
+        data = response.json()
+
+        if isinstance(data.get("items"), list):
+            return data
+    except (requests.RequestException, ValueError, AttributeError):
+        pass
+
+    return {"active_document_id": None, "items": []}
+
+
+def menu_level(items, path):
+    """The titles and items of the level that is open."""
+    titles = []
+
+    for title in path:
+        group = next(
+            (
+                item for item in items
+                if item.get("label") == title and "items" in item
+            ),
+            None,
+        )
+
+        # The menu changed: show what is still there.
+        if group is None:
+            break
+
+        titles.append(title)
+        items = group["items"]
+
+    return titles, items
+
+
+def open_menu(path):
+    st.session_state.menu_open = True
+    st.session_state.menu_path = path
+
+
+def same_document(document_id):
+    """A conversation is tied to one reference PDF (as in
+    submit_question)."""
+    previous_id = st.session_state.history_document_id
+
+    if previous_id is not None and previous_id != document_id:
+        path = st.session_state.menu_path
+        reset_conversation()
+        st.session_state.menu_path = path
+        st.session_state.document_changed = True
+
+    st.session_state.history_document_id = document_id
+
+
+def tap_prompt(item, document_id):
+    """A menu item whose answer depends on what the user types next. Both
+    messages are kept as context, so the AI knows what "old laptop" is
+    about."""
+    st.session_state.document_changed = False
+    same_document(document_id)
+    add_message("user", item["question"], context=True)
+    add_message("assistant", item["prompt"], context=True)
+    st.session_state.menu_open = False
+    set_ui_event("answered")
+
+
+def tap_question(question):
+    """Show the ready answer of a tapped question."""
+    st.session_state.selected_route = None
+    st.session_state.document_changed = False
+
+    try:
+        response = requests.post(
+            f"{API_URL}/menu/answer",
+            json={
+                "question": question,
+                "user_id": st.session_state.kv_uid,
+            },
+            timeout=(5, 15),
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if not isinstance(data.get("answer"), str) or not data["answer"].strip():
+            raise ValueError("Invalid menu answer")
+    except requests.RequestException as error:
+        add_message("user", question)
+        add_message("assistant", service_message(error), error=True)
+    except (ValueError, AttributeError):
+        add_message("user", question)
+        add_message(
+            "assistant",
+            "I couldn't read the service response. Please try again.",
+            error=True,
+        )
+    else:
+        same_document(data.get("active_document_id"))
+        # Kept as context, so a typed follow-up ("how long does that
+        # take?") is understood.
+        add_message("user", question, context=True)
+        add_message(
+            "assistant",
+            data["answer"],
+            data=data,
+            context=True,
+            speech=data.get("speech") or None,
+        )
+
+    # "sent": scroll to the question and stop any reply being read aloud.
+    set_ui_event("sent")
+
+
+def render_menu():
+    menu = load_menu()
+
+    if not menu["items"]:
+        return
+
+    if not st.session_state.menu_open:
+        st.button(
+            "Menu",
+            key="kv_menu_open",
+            icon=":material/apps:",
+            on_click=open_menu,
+            args=([],),
+        )
+        return
+
+    titles, items = menu_level(menu["items"], st.session_state.menu_path)
+
+    with st.container(key="kv_menu", gap="small"):
+        st.markdown(
+            '<div class="kv-menu-title">'
+            + html.escape(" › ".join(titles) or MENU_HINT)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
+        # One below the other, so the list is easy to scan on a phone.
+        with st.container(key="kv_menu_items", gap="xsmall"):
+            for item in items:
+                if "items" in item:
+                    action, args = open_menu, ([*titles, item["label"]],)
+                elif "prompt" in item:
+                    action = tap_prompt
+                    args = (item, menu["active_document_id"])
+                else:
+                    action, args = tap_question, (item["question"],)
+
+                st.button(
+                    item["label"],
+                    key="kv_menu_item_" + "_".join(
+                        re.sub(r"\W+", "-", part)
+                        for part in (*titles, item["label"])
+                    ),
+                    icon=item.get("icon"),
+                    width="stretch",
+                    on_click=action,
+                    args=args,
+                )
+
+            if titles:
+                st.button(
+                    "Back",
+                    key="kv_menu_back",
+                    icon=":material/arrow_back:",
+                    on_click=open_menu,
+                    args=(titles[:-1],),
+                )
 
 
 def submit_question(question, voice=False):
@@ -2312,7 +2538,14 @@ for index, message in enumerate(
 
 voice_busy = bool(st.session_state.pending_audio)
 
+if not busy:
+    render_menu()
+
 if busy:
+    # After a typed or spoken question the menu is one tap away.
+    st.session_state.menu_open = False
+    st.session_state.menu_path = []
+
     with (
         st.container(key="kv_msg_user_pending"),
         st.chat_message(

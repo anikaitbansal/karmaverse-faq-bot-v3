@@ -704,7 +704,8 @@ def fallback(
 
 
 def ready_answer_result(entry: dict, active_id: str) -> dict:
-    """The reply for a ready answer (token cut, step 7): the FAQ text, with
+    """The reply for a ready answer or a menu tap (token cut, step 7): the
+    FAQ text, with
     the usual emoji and page buttons."""
     routes = load_navigation_routes()
     answer = with_contact_line(entry["answer"], SUPPORT_EMAIL, SUPPORT_PHONE)

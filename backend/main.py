@@ -22,6 +22,7 @@ from starlette.concurrency import run_in_threadpool
 
 from backend.limits import (
     LimitError,
+    count_tap,
     finish_question,
     start_question,
     store,
@@ -38,12 +39,14 @@ from backend.rag_service import (
     GenerationUnavailableError,
     InvalidGeneratedAnswerError,
     answer_from_active_pdf,
+    ready_answer_result,
 )
 from backend.retrieval_service import retrieve_chunks
 from backend.llm_service import AIBusyError, describe_models, models_line
 from backend.saved_answers import clear_saved_answers, saved_answer_stats
 from backend.schemas import (
     ChatRequest,
+    MenuAnswerRequest,
     NavigationAction,
     TranscribeResponse,
     VoiceErrorDetail,
@@ -517,6 +520,57 @@ def chat(request: ChatRequest):
             "active_document_id"
         ),
     }
+
+
+# Token cut, step 7 (Dec 2026): the tap menu shown at the start of a chat.
+# The website and apps can use the same two routes. No AI is used.
+@app.get("/menu")
+def get_menu():
+    def read_menu():
+        document_id = get_active_document_id()
+        return {
+            "active_document_id": document_id,
+            "items": ready_answers.menu_for(document_id) if document_id else [],
+        }
+
+    return run_document_action(read_menu)
+
+
+@app.post("/menu/answer", response_model=PublicChatResponse)
+def answer_menu_tap(request: MenuAnswerRequest):
+    try:
+        count_tap(request.user_id)
+    except LimitError as error:
+        raise HTTPException(
+            status_code=error.status,
+            detail=error.public(),
+        ) from None
+
+    def read_answer():
+        document_id = get_active_document_id()
+        entry = document_id and ready_answers.find_tapped_answer(
+            request.question, document_id
+        )
+        return ready_answer_result(entry, document_id) if entry else None
+
+    result = run_document_action(read_answer)
+
+    if result is None:
+        # The PDF changed after the menu was shown.
+        message = (
+            "That question isn't in the menu any more. Please type your "
+            "question instead."
+        )
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "menu_changed",
+                "message": message,
+                "speech": message,
+            },
+        )
+
+    return {**result, "speech": speech_text(result["answer"])}
 
 
 @app.post("/debug/answer", dependencies=[Depends(require_debug_routes)])

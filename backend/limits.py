@@ -20,6 +20,8 @@ Limits (decided 10 Dec 2026):
             up the voice quota. USER_DAILY_LIMITS=off switches only
             these daily limits off, for testers; never on a real server
             (docker-compose.prod.yml keeps them on)
+    menu    a tap in the menu uses no AI, so it doesn't count towards the
+            30 a day (decided 23 Dec 2026); at most 30 taps a minute
     No limit per internet address: on the test screen every request comes
     from the screen's own server, and after integration the login token
     does the job. To revisit only if guest mode (M9) is built.
@@ -74,6 +76,7 @@ KEY_PREFIX = os.getenv("REDIS_KEY_PREFIX", "faqbot:")
 MIN_GAP_SECONDS = env_number("USER_MIN_GAP_SECONDS", 2)
 QUESTIONS_PER_MINUTE = int(env_number("USER_QUESTIONS_PER_MINUTE", 6))
 RECORDINGS_PER_MINUTE = int(env_number("USER_RECORDINGS_PER_MINUTE", 6))
+TAPS_PER_MINUTE = int(env_number("USER_TAPS_PER_MINUTE", 30))
 QUESTIONS_PER_DAY = int(env_number("USER_QUESTIONS_PER_DAY", 30))
 RECORDINGS_PER_DAY = int(env_number("USER_RECORDINGS_PER_DAY", 45))
 # Anything except a clear "off" keeps the daily limits on.
@@ -497,6 +500,17 @@ def finish_question(user_id: str | None) -> None:
 
     store.delete(f"busy:{user_id}", f"voice_open:{user_id}")
     store.set(f"done:{user_id}", str(time.time()), max(MIN_GAP_SECONDS, 1) + 5)
+
+
+def count_tap(anonymous_id: str | None) -> None:
+    """Before answering a tap in the menu. Raises LimitError."""
+    user_id = identify_user(anonymous_id)
+
+    if user_id is None:
+        raise LimitError("missing_user_id")
+
+    if store.count_recent(f"minute:t:{user_id}", 60, add=True) > TAPS_PER_MINUTE:
+        raise LimitError("too_fast", f"over {TAPS_PER_MINUTE} taps per minute")
 
 
 def start_recording(anonymous_id: str | None) -> tuple[str, int]:

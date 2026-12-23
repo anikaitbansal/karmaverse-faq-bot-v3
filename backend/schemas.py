@@ -49,6 +49,13 @@ class ChatRequest(BaseModel):
         return self
 
 
+class MenuAnswerRequest(BaseModel):
+    """A tapped menu question, exactly as GET /menu gave it."""
+
+    question: str = Field(min_length=1, max_length=500)
+    user_id: Optional[str] = Field(default=None, pattern=USER_ID_PATTERN)
+
+
 class NavigationAction(BaseModel):
     route_id: str
     label: str

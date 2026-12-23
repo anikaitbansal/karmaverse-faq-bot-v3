@@ -68,5 +68,199 @@
       "wallet"
     ],
     "What can I do in my Profile?": []
-  }
+  },
+  "menu": [
+    {
+      "label": "Pickups",
+      "icon": "🚚",
+      "items": [
+        {
+          "label": "Book a pickup",
+          "icon": "📅",
+          "question": "How do I schedule a waste pickup?"
+        },
+        {
+          "label": "What can I give?",
+          "icon": "♻️",
+          "question": "What kinds of waste can I give in a pickup?"
+        },
+        {
+          "label": "Coins for an item",
+          "icon": "🪙",
+          "question": "How many coins do I get for an item?",
+          "prompt": "Which item do you want to give? Type its name, for example \"old laptop\" or \"newspapers\"."
+        },
+        {
+          "label": "Track my pickup",
+          "icon": "📍",
+          "question": "Where can I track my pickups?"
+        },
+        {
+          "label": "Cancel a pickup",
+          "icon": "❌",
+          "question": "How do I cancel a pickup?"
+        },
+        {
+          "label": "Change time or items",
+          "icon": "✏️",
+          "question": "Can I change my pickup time slot, date or address?"
+        },
+        {
+          "label": "No coins after pickup",
+          "icon": "🔍",
+          "question": "The agent collected my waste, but I haven't received any coins. What should I do?"
+        }
+      ]
+    },
+    {
+      "label": "Coins & Wallet",
+      "icon": "🪙",
+      "items": [
+        {
+          "label": "What is a coin worth?",
+          "icon": "💱",
+          "question": "How much is one KarmaCoin worth in rupees?"
+        },
+        {
+          "label": "Redeem for money",
+          "icon": "💰",
+          "question": "How do I redeem KarmaCoins for money?"
+        },
+        {
+          "label": "See my balance",
+          "icon": "👛",
+          "question": "Where can I see my KarmaCoin balance and history?"
+        },
+        {
+          "label": "Send to a friend",
+          "icon": "📤",
+          "question": "Can I send KarmaCoins to a friend?"
+        },
+        {
+          "label": "Donate",
+          "icon": "🌳",
+          "question": "How do I donate my KarmaCoins?"
+        },
+        {
+          "label": "Reward Streak",
+          "icon": "🔥",
+          "question": "What is the Reward Streak and how do I keep it going?"
+        }
+      ]
+    },
+    {
+      "label": "Quiz",
+      "icon": "🎯",
+      "items": [
+        {
+          "label": "How it works",
+          "icon": "💡",
+          "question": "How does the daily eco-quiz work?"
+        },
+        {
+          "label": "Coins I can earn",
+          "icon": "🪙",
+          "question": "How many coins can I earn from the quiz?"
+        },
+        {
+          "label": "How often can I play?",
+          "icon": "📆",
+          "question": "How often can I play the daily quiz?"
+        },
+        {
+          "label": "I closed it halfway",
+          "icon": "⏸️",
+          "question": "What happens if I close or refresh the quiz halfway?"
+        },
+        {
+          "label": "Quiz coins missing",
+          "icon": "🔍",
+          "question": "I completed the quiz but my coins are not showing in my Wallet."
+        }
+      ]
+    },
+    {
+      "label": "Refer a friend",
+      "icon": "🎁",
+      "items": [
+        {
+          "label": "How it works",
+          "icon": "💡",
+          "question": "How does the referral programme work?"
+        },
+        {
+          "label": "Friends I referred",
+          "icon": "👥",
+          "question": "Where can I see the list of friends I have referred?"
+        },
+        {
+          "label": "Referral alerts",
+          "icon": "🔔",
+          "question": "Will I get a notification when my friend joins or when I get referral rewards?"
+        },
+        {
+          "label": "Referral coins missing",
+          "icon": "🔍",
+          "question": "My referral coins are missing or changed."
+        }
+      ]
+    },
+    {
+      "label": "Something else",
+      "icon": "💬",
+      "items": [
+        {
+          "label": "Contact support",
+          "icon": "📞",
+          "question": "How do I contact KarmaVerse support?"
+        },
+        {
+          "label": "Cities we serve",
+          "icon": "🏙️",
+          "question": "Which cities does KarmaVerse serve?"
+        },
+        {
+          "label": "Not getting notifications",
+          "icon": "🔕",
+          "question": "What should I do if I am not receiving notifications?"
+        },
+        {
+          "label": "Delete my account",
+          "icon": "🗑️",
+          "question": "How do I delete my KarmaVerse account?"
+        },
+        {
+          "label": "Carbon footprint",
+          "icon": "👣",
+          "items": [
+            {
+              "label": "What is it?",
+              "icon": "💡",
+              "question": "What is the Carbon Footprint feature in KarmaVerse?"
+            },
+            {
+              "label": "Where do I find it?",
+              "icon": "📍",
+              "question": "Where can I check my carbon footprint?"
+            },
+            {
+              "label": "How is it calculated?",
+              "icon": "🧮",
+              "question": "How does KarmaVerse calculate my carbon footprint?"
+            },
+            {
+              "label": "Carbon saved by my pickups",
+              "icon": "🌱",
+              "question": "How much carbon emission have I saved through my pickups?"
+            }
+          ]
+        },
+        {
+          "label": "Events",
+          "icon": "🎉",
+          "question": "What is the Event Hub in KarmaVerse?"
+        }
+      ]
+    }
+  ]
 }

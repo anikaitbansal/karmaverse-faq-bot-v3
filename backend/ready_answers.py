@@ -19,6 +19,8 @@ data/ready_answers.json lists the questions that always go to the AI (item
 prices, which depend on the item), those that get a ready answer only when
 tapped in the menu (the user is usually describing their own problem), and
 the page buttons of answers where the usual choice of buttons doesn't fit.
+It also holds the tap menu shown at the start of a chat (GET /menu). A tap
+names its FAQ question, so it needs no matching (POST /menu/answer).
 
 The answers are read from the active PDF, so a new PDF updates them. The
 search model's vectors of the wordings (about 460 short texts) are kept in
@@ -336,16 +338,88 @@ def decide(
     return entry, "matched"
 
 
+_entries: tuple[str, list[dict]] | None = None
 _ready: tuple[str, ReadyAnswers] | None = None
 _building: str | None = None
 _lock = threading.Lock()
+
+
+def entries_of(document_id: str) -> list[dict]:
+    """The FAQ questions and answers of a PDF, read once and then kept."""
+    global _entries
+
+    kept = _entries
+
+    if kept is None or kept[0] != document_id:
+        kept = (document_id, read_entries(_read_chunks(document_id)))
+
+        # An empty list may be a passing problem, so it is read again.
+        if kept[1]:
+            _entries = kept
+
+    return kept[1]
+
+
+def menu_for(document_id: str) -> list[dict]:
+    """The tap menu, without questions the PDF doesn't have (any more)."""
+    in_pdf = {
+        tidy_question(entry["question"])
+        for entry in entries_of(document_id)
+        if entry["kind"] != ALWAYS_AI
+    }
+
+    def usable(items: list[dict]) -> list[dict]:
+        kept = []
+
+        for item in items:
+            if "items" in item:
+                item = {**item, "items": usable(item["items"])}
+
+                if not item["items"]:
+                    continue
+            # An item with a "prompt" asks the user to type, for the AI.
+            elif (
+                "prompt" not in item
+                and tidy_question(item["question"]) not in in_pdf
+            ):
+                logger.warning(
+                    "Menu question is not in the PDF: %s", item["question"]
+                )
+                continue
+
+            kept.append(item)
+
+        return kept
+
+    if not in_pdf:
+        return []
+
+    return usable(
+        json.loads(SETTINGS_FILE.read_text(encoding="utf-8")).get("menu", [])
+    )
+
+
+def find_tapped_answer(question: str, document_id: str) -> dict | None:
+    """The FAQ page of a tapped question. Item prices are left out: those
+    depend on the item, so the AI answers them."""
+    tapped = tidy_question(question)
+
+    for entry in entries_of(document_id):
+        if (
+            entry["kind"] != ALWAYS_AI
+            and tidy_question(entry["question"]) == tapped
+        ):
+            store.add(f"answer_stats:{today()}:menu_tap", 1, STATS_SECONDS)
+            return entry
+
+    return None
 
 
 def _build(document_id: str) -> None:
     global _ready, _building
 
     try:
-        made = ReadyAnswers(read_entries(_read_chunks(document_id)))
+        made = ReadyAnswers(entries_of(document_id))
 
         with _lock:
             _ready = (document_id, made)
