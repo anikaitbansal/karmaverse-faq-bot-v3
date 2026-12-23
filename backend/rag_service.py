@@ -140,7 +140,9 @@ CLASSIFIED_PATTERN = re.compile(
     r"|\s+is\s+classified\s+(?:as|under)\s+)",
     re.IGNORECASE,
 )
-AGENT_NOTE = "The pickup agent confirms the category at pickup."
+AGENT_NOTE = "The pickup agent confirms the category and condition at pickup."
+# Every other answer with an item's coins ends with this (23 Dec 2026).
+CONDITION_NOTE = "The pickup agent will verify the condition at pickup."
 
 
 def item_is_listed(item: str, passages: str) -> bool:
@@ -427,8 +429,7 @@ Numbers and pickup rates:
   "[Item] is not listed by name in the KarmaVerse rates. The closest
   category is [other ...]: [N] KarmaCoins (₹[X]) per kg." or, for
   appliances and electronics, "... [N] KarmaCoins (₹[X]) per piece if
-  working / [N] KarmaCoins (₹[Y]) per piece if not working." Then end
-  with "The pickup agent confirms the category at pickup." Never say it
+  working / [N] KarmaCoins (₹[Y]) per piece if not working." Never say it
   "is classified as" a category. If it could belong to two categories,
   give both rates. Choosing the category is allowed; the numbers must be
   copied exactly from the passages and quoted as evidence.
@@ -893,10 +894,12 @@ def build_navigation(
     # answer itself mentions. Either way, keep only buttons the question
     # is about (no Store button for "App Store", no quiz button for
     # "KYC isn't needed for the quiz").
+    # If none of the model's choices fits the question (it picked the
+    # wallet for "when do I get the bonus for inviting a friend?"), the
+    # destinations the answer mentions are tried as well (23 Dec 2026).
     candidates = routes_relevant_to(
-        question,
-        list(route_ids) or routes_mentioned_in(answer),
-    )
+        question, list(route_ids)
+    ) or routes_relevant_to(question, routes_mentioned_in(answer))
 
     navigation = []
     seen = set()
@@ -966,6 +969,63 @@ def rate_without_unit(answer: str) -> bool:
             return True
 
     return False
+
+
+# An item's coins: "100 KarmaCoins (₹10) per kg", "2,000 KarmaCoins per
+# piece", "15,000 KarmaCoins (₹1,500) per piece if working".
+ITEM_COINS = re.compile(
+    r"\d[^.!?\n]*\b(?:per|a|an|each)\s+(?:\w+\s+)?"
+    r"(?:kg|kilo|kilogram|piece|pair)s?\b"
+    # With an amount, or "mark them as Working" in the booking steps counts.
+    r"|\bworking\b[^\n]*(?:\d\s*(?:karma\s*)?coins?\b|₹)"
+    r"|(?:\d\s*(?:karma\s*)?coins?\b|₹)[^\n]*\bworking\b",
+    re.IGNORECASE,
+)
+# The minimum pickup amount is explained with a newspaper rate.
+MINIMUM_AMOUNT = re.compile(
+    r"\bat\s+least\s+1,000\b|\bminimum\s+(?:pickup|amount|value|order)\b",
+    re.IGNORECASE,
+)
+# The model's own version of the line, so it is never there twice.
+AGENT_SENTENCE = re.compile(
+    r"[ \t]*(?:The|A|Our)\s+(?:pickup\s+)?agent\s+(?:will\s+)?"
+    r"(?:confirm|verif|check)\w*\b[^.!?\n]*[.!?]",
+    re.IGNORECASE,
+)
+
+
+def add_agent_note(answer: str) -> str:
+    """Answers about an item's coins end with one line about the pickup
+    agent (decided by Anikait, 23 Dec 2026). Written by code, so it is
+    always there, in the same words, and costs no tokens."""
+    if "not listed by name" in answer.lower():
+        note = AGENT_NOTE
+    elif ITEM_COINS.search(answer) and not MINIMUM_AMOUNT.search(answer):
+        note = CONDITION_NOTE
+    else:
+        return answer
+
+    answer = AGENT_SENTENCE.sub("", answer).rstrip()
+    last_line = answer.rsplit("\n", 1)[-1].lstrip()
+
+    if last_line.startswith("- "):
+        return f"{answer}\n\n{note}"
+
+    if answer and answer[-1] not in ".!?":
+        answer = f"{answer}."
+
+    return f"{answer} {note}"
+
+
+def names_category(answer: str, standalone_question: str) -> bool:
+    """True when the answer says which waste category it used, in any
+    words ("is counted as other textiles", "Other large appliances earn")."""
+    hint = SEARCH_HINT.search(standalone_question or "")
+
+    return bool(
+        re.search(r"\bother\s+[a-z]{3,}|\bcategor", answer, re.IGNORECASE)
+        or (hint and hint.group("words").strip().lower() in answer.lower())
+    )
 
 
 def add_pickup_button_for_rates(
@@ -1298,19 +1358,26 @@ def retrieve_for_questions(
     known = {chunk["chunk_id"]: chunk for chunk in everything}
     chosen = {}
 
+    def by_keywords(text: str) -> list[dict]:
+        # Marked, so a low meaning score doesn't drop them later.
+        return [
+            {**known.get(chunk["chunk_id"], chunk), "by_keywords": True}
+            for chunk in keyword_chunks(text, active_id)
+        ]
+
     def take(chunks: list[dict], up_to: int) -> None:
         for chunk in chunks:
             if len(chosen) >= up_to:
                 return
-            # The same passage found by meaning also has a score.
-            chosen.setdefault(
-                chunk["chunk_id"], known.get(chunk["chunk_id"], chunk)
-            )
+            if chunk.get("by_keywords") and chunk["chunk_id"] in chosen:
+                chosen[chunk["chunk_id"]] = chunk
+
+            chosen.setdefault(chunk["chunk_id"], chunk)
 
     if several:
         for part in parts:
             take(by_meaning(searches[part.lower()])[:1], len(chosen) + 1)
-            take(keyword_chunks(part, active_id), len(chosen) + 1)
+            take(by_keywords(part), len(chosen) + 1)
 
         limit = PASSAGES_PER_QUESTION * len(parts)
     else:
@@ -1323,12 +1390,12 @@ def retrieve_for_questions(
         # Otherwise: the best page that isn't chosen yet.
         if hint:
             take(
-                keyword_chunks(hint.group("words"), active_id)[:1],
+                by_keywords(hint.group("words"))[:1],
                 len(chosen) + 1,
             )
         else:
             take(
-                keyword_chunks(standalone_question, active_id),
+                by_keywords(standalone_question),
                 len(chosen) + 1,
             )
 
@@ -1550,16 +1617,16 @@ def _answer_from_active_pdf(
             active_id,
         )
 
-    # A passage found only by keywords has no meaning score. It is kept when
-    # at least one passage is close enough in meaning; without that, the
-    # question is most likely not about KarmaVerse.
+    # A passage chosen by keywords has no meaning score, or a low one. It is
+    # kept when at least one passage is close enough in meaning; without
+    # that, the question is most likely not about KarmaVerse.
     chunks = [
         chunk
         for chunk in retrieval["chunks"]
-        if chunk["score"] is None or chunk["score"] >= minimum_score
+        if chunk.get("by_keywords") or chunk["score"] >= minimum_score
     ]
 
-    if all(chunk["score"] is None for chunk in chunks):
+    if not any((chunk["score"] or 0) >= minimum_score for chunk in chunks):
         return fallback(
             "low_relevance",
             active_id,
@@ -1663,6 +1730,17 @@ def _answer_from_active_pdf(
             )
             not_told_unlisted = False
 
+        # Any other wording that names the category is fine too: the code
+        # adds "is not listed by name" itself further down (23 Dec 2026).
+        if not_told_unlisted and names_category(
+            generated.answer, standalone_question
+        ):
+            logger.warning(
+                "Answer didn't say %r is not listed by name; added in code",
+                missing_item,
+            )
+            not_told_unlisted = False
+
         # The model sometimes multiplies anyway (for example 5.2 kg x 100),
         # or copies a bare rate line without "per kg". Ask once more with a
         # correction; this costs one extra call only when it happens.
@@ -1733,8 +1811,7 @@ def _answer_from_active_pdf(
                 f'"{missing_item}" is not named in source_passages. Use the '
                 f'template: "{missing_item[:1].upper()}{missing_item[1:]} is '
                 "not listed by name in the KarmaVerse rates. The closest "
-                'category is [other ...]: [rate]. The pickup agent confirms '
-                'the category at pickup."'
+                'category is [other ...]: [rate]."'
             )
 
         if corrections:
@@ -1887,6 +1964,8 @@ def _answer_from_active_pdf(
             "resolved_question=%r",
             standalone_question,
         )
+
+    answer = add_agent_note(answer)
 
     # A friendly finishing touch (topic emoji, tier medals). Done last,
     # after every check, so it never affects what was verified.
