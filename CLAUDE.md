@@ -47,7 +47,7 @@ Branch `token-cut`, made from `main` at `82598b0`. Nothing is pushed.
 
 | Milestone | Status |
 |---|---|
-| 1. Token cut | In progress: Steps 0-6 done, two small fixes to test, Step 7 left |
+| 1. Token cut | In progress: Steps 0-6 and two fixes done and tested, Step 7 left |
 | 2. Inconsistencies | Not started |
 | 3. Metrics | Not started |
 | 4. Integration | Not now. Stop after milestone 3 |
@@ -65,6 +65,7 @@ Branch `token-cut`, made from `main` at `82598b0`. Nothing is pushed.
 | Step 5: 3 FAQ passages instead of 5 (2 by meaning, 1 by keywords, `backend/keyword_search.py`) | `5bc14f2` |
 | Step 6: shorter evidence quotes | `9092b36` |
 | Docs | `241926e` |
+| Two fixes after the full run: footwear words find the shoes page; "falls under" is reworded in code (`fix_falls_under`) instead of asking the AI again | see `git log` |
 
 ### Results so far (53 questions, free Groq plan)
 
@@ -79,12 +80,7 @@ Known and accepted:
 - "going back to the first thing i asked..." fails, because only the last 6 messages are sent.
 - The KYC answer is correct but no longer mentions the bank details or UPI ID, so its test shows FAIL.
 
-### Now: two small fixes (in the code, not tested with the real AI yet)
-
-1. `backend/keyword_search.py`: footwear, sandals, chappals, slippers, boots and sneakers count as "shoes". Before this, "puma ke shoes" got the fallback.
-2. `backend/rag_service.py`, `fix_falls_under`: "An old oven falls under X" is reworded in code to "is not listed by name; the closest category is X", instead of asking the AI again (about 3,000 tokens).
-
-To check: run the `items` group with label `fixes` (commands below). Expected: 7/7, and no "asked again because" line for the oven and the dupatta.
+Two fixes, tested on the `items` group only (label `fixes`, commit `7dbd285`): 7/7 passed, 5,514 -> 4,675 tokens per question, no second AI calls. Not a full run: together with the table above that works out to 52 of 53 passed, about 4,600 tokens per question and about 71 questions a day with no caching.
 
 ### Next: Step 7, answers without the AI
 
