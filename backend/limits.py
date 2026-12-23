@@ -11,8 +11,17 @@ Limits (decided 10 Dec 2026):
     item 2  one question at a time per user ("Please wait for the answer")
     item 3  2 seconds after an answer before the next question, and at
             most 6 questions and 6 voice recordings per minute per user
-    daily   100 questions and 100 recordings per user per day (India
-            time), changeable in .env (the team confirms the number)
+    daily   30 questions per user per day, typed and spoken together
+            (India time; was 100 until 22 Dec 2026), changeable in .env
+            (the team confirms the number). A spoken question is counted
+            once, when its words reach /chat; a recording that wasn't
+            understood is not a question. Recordings have their own, higher
+            limit (45), only so that failed or unused recordings can't use
+            up the voice quota. USER_DAILY_LIMITS=off switches only
+            these daily limits off, for testers; never on a real server
+            (docker-compose.prod.yml keeps them on)
+    menu    a tap in the menu uses no AI, so it doesn't count towards the
+            30 a day (decided 23 Dec 2026); at most 30 taps a minute
     No limit per internet address: on the test screen every request comes
     from the screen's own server, and after integration the login token
     does the job. To revisit only if guest mode (M9) is built.
@@ -67,8 +76,18 @@ KEY_PREFIX = os.getenv("REDIS_KEY_PREFIX", "faqbot:")
 MIN_GAP_SECONDS = env_number("USER_MIN_GAP_SECONDS", 2)
 QUESTIONS_PER_MINUTE = int(env_number("USER_QUESTIONS_PER_MINUTE", 6))
 RECORDINGS_PER_MINUTE = int(env_number("USER_RECORDINGS_PER_MINUTE", 6))
-QUESTIONS_PER_DAY = int(env_number("USER_QUESTIONS_PER_DAY", 100))
-RECORDINGS_PER_DAY = int(env_number("USER_RECORDINGS_PER_DAY", 100))
+TAPS_PER_MINUTE = int(env_number("USER_TAPS_PER_MINUTE", 30))
+QUESTIONS_PER_DAY = int(env_number("USER_QUESTIONS_PER_DAY", 30))
+RECORDINGS_PER_DAY = int(env_number("USER_RECORDINGS_PER_DAY", 45))
+# Anything except a clear "off" keeps the daily limits on.
+DAILY_LIMITS_ON = os.getenv("USER_DAILY_LIMITS", "on").strip().lower() not in (
+    "off", "false", "no", "0",
+)
+
+if not DAILY_LIMITS_ON:
+    logger.warning(
+        "USER_DAILY_LIMITS=off: no daily limit per user (for testing only)"
+    )
 
 # Safety nets, in case a request dies without freeing its lock.
 QUESTION_LOCK_SECONDS = 180
@@ -103,6 +122,13 @@ LIMIT_ERRORS = {
         429,
         "You've reached today's limit of questions. Please come back "
         "tomorrow.",
+    ),
+    # Too many recordings but questions left: typing still works. The same
+    # code and message as when the whole bot's voice allowance is used up.
+    "voice_daily_limit": (
+        503,
+        "Voice questions are taking a break for today. Please type your "
+        "question instead.",
     ),
 }
 
@@ -414,7 +440,6 @@ def short_id(user_id: str | None) -> str:
 def _check_speed_and_day(user_id: str, kind: str) -> None:
     """kind "q" (questions) or "v" (voice recordings). Raises LimitError."""
     per_minute = QUESTIONS_PER_MINUTE if kind == "q" else RECORDINGS_PER_MINUTE
-    per_day = QUESTIONS_PER_DAY if kind == "q" else RECORDINGS_PER_DAY
 
     finished = store.get(f"done:{user_id}")
 
@@ -424,10 +449,21 @@ def _check_speed_and_day(user_id: str, kind: str) -> None:
     if store.count_recent(f"minute:{kind}:{user_id}", 60, add=False) >= per_minute:
         raise LimitError("too_fast", f"over {per_minute} per minute")
 
-    used_today = store.get(f"day:{today()}:{kind}:{user_id}")
+    if not DAILY_LIMITS_ON:
+        return
 
-    if used_today is not None and float(used_today) >= per_day:
-        raise LimitError("daily_limit", f"over {per_day} today")
+    def used_today(counted: str) -> float:
+        return float(store.get(f"day:{today()}:{counted}:{user_id}") or 0)
+
+    # Typed and spoken questions share this count, so a user with none left
+    # is told before a recording is sent to speech to text.
+    if used_today("q") >= QUESTIONS_PER_DAY:
+        raise LimitError("daily_limit", f"over {QUESTIONS_PER_DAY} today")
+
+    if kind == "v" and used_today("v") >= RECORDINGS_PER_DAY:
+        raise LimitError(
+            "voice_daily_limit", f"over {RECORDINGS_PER_DAY} recordings today"
+        )
 
 
 def _count(user_id: str, kind: str) -> int:
@@ -464,6 +500,17 @@ def finish_question(user_id: str | None) -> None:
 
     store.delete(f"busy:{user_id}", f"voice_open:{user_id}")
     store.set(f"done:{user_id}", str(time.time()), max(MIN_GAP_SECONDS, 1) + 5)
+
+
+def count_tap(anonymous_id: str | None) -> None:
+    """Before answering a tap in the menu. Raises LimitError."""
+    user_id = identify_user(anonymous_id)
+
+    if user_id is None:
+        raise LimitError("missing_user_id")
+
+    if store.count_recent(f"minute:t:{user_id}", 60, add=True) > TAPS_PER_MINUTE:
+        raise LimitError("too_fast", f"over {TAPS_PER_MINUTE} taps per minute")
 
 
 def start_recording(anonymous_id: str | None) -> tuple[str, int]:

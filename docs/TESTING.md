@@ -153,7 +153,7 @@ The admin key: in http://localhost:8000/docs, **POST /documents/{document_id}/ac
 
 ### 2.10 Saved answers (M3)
 
-1. Click **New chat** (or refresh), ask "How do I redeem my karma coins?". It answers normally.
+1. Click **New chat** (or refresh), ask "how much for 1 kg of newspaper". It answers normally. (Many common questions get a ready answer from the FAQ instead, without the AI; those count as `ready_answer`, not as saved answers.)
 2. Refresh, and type exactly the same question (capitals and punctuation may differ). The answer should appear almost instantly.
 3. Check the counts with your admin key:
    ```powershell
@@ -174,11 +174,19 @@ Expected: a follow-up asked in the same chat may still take the normal time, bec
 - **Quota used up:** you should get the "busy" message with the support contact (see section 1).
 - Failed questions should not confuse later answers: after an error, ask a normal question and it should be answered normally.
 
+### 2.12 Tap menu (no quota used)
+
+1. Click **New chat**. Five buttons appear: Pickups, Coins & Wallet, Quiz, Refer a friend, Something else.
+2. Tap a topic, then a question. The answer appears almost instantly and the menu stays open below it. **Back** goes up one level.
+3. Tap **Pickups**, then **Coins for an item**, and type an item ("old laptop"). This one uses the AI.
+4. After a typed question the menu closes. **Menu** opens it again.
+5. Tap a question, then type a follow-up ("how long does that take?"). The bot should know what "that" is.
+
 ---
 
 ## 3. Automatic test script
 
-The script asks the bot prepared questions in **6 groups** and checks the result, the buttons, words the answer must include and words it must **not** include (for example a calculated total like "520").
+The script asks the bot prepared questions in **7 groups** and checks the result, the buttons, words the answer must include and words it must **not** include (for example a calculated total like "520").
 
 | Group | Questions | What it covers |
 |---|---|---|
@@ -188,6 +196,7 @@ The script asks the bot prepared questions in **6 groups** and checks the result
 | `earning` | 10 | Ways to earn coins, typos, pickups and cancelling; "redeem" (Wallet) versus "buy something" (Store) |
 | `quiz` | 7 | The daily quiz, referrals, "what can I do on the app" |
 | `followups` | 9 | Follow-up questions, tester tickets, the support phone |
+| `longchat` | 4 | Follow-ups after a long chat. The last one refers to the very first question, which the bot may no longer see |
 
 Run **one group at a time**:
 
@@ -223,6 +232,7 @@ docker compose exec backend python tests/check_voice_recordings.py
 docker compose --profile loadtest stop loadtest-backend
 ```
 
+- **`check_ready_answers.py`** checks the answers sent without the AI: 156 questions that may get one and 193 that must go to the AI. It uses no Groq quota. Run it after changing `backend/ready_answers.py`, `data/ready_answers.json` or the FAQ PDF. Any line starting with WRONG must be fixed; a question that goes to the AI is fine.
 - **`load_test.py`** sends real FAQ questions through `/chat` as different test users: 10, 25, 50 and 100 people at the same moment. For each round it shows how many were answered, refused or failed, the typical, 95% and slowest wait, and answers per minute. Every question is new, so no saved answer is reused (the worst case). The pretend AI takes 0.8-1.6 s per call, so about 2.4 s is the fastest possible answer. Results are saved in `tests/results/load_<date-time>.json`.
 - **`check_voice_recordings.py`** sends ten made-up recordings: not audio, a broken WAV, too short, silence, very quiet hiss, low hum, too long, too big, a steady beep and loud hiss. The first eight must be refused with the right code before speech to text. The beep and loud hiss get past the speech detector (also at `VOICE_VAD_LEVEL=3`), so with real Whisper each would cost one voice request.
 - The pretend AI only works while `DEBUG_ROUTES=true`, and both scripts refuse to run against a backend whose AI is real.
@@ -234,6 +244,11 @@ Why groups: one question uses about 7,000 of the free 200,000 daily tokens, so e
 - **PASS**: the bot answered (or correctly refused) with the expected buttons and wording.
 - Under each answer, `time:` shows how long it took (rewrite / search / answer) and `tokens:` how many tokens it used (in, of which cached and free, and out). The end shows the average per question.
 - Every run is saved to `tests/results/<group>_<date-time>.json` (full answers, times, tokens), so later runs can be compared side by side. That folder is not committed to git.
+- To name a run, add `--label NAME`. `--only-failed FILE` asks again only the questions that failed in a saved file. To see one run, or two side by side (tokens, retries, PASS/FAIL changes, questions a day; no quota used):
+  ```bash
+  docker compose exec backend python tests/compare_results.py step0
+  docker compose exec backend python tests/compare_results.py step0 step124
+  ```
 - **FAIL**: the reason is printed under the question (wrong status, missing button, missing words, or words that shouldn't be there).
 - The AI words its answers slightly differently each time. If a question fails once but passes when you run it again, report it as "flaky", not as broken.
 - If a question shows `HTTP 503` even after the script's retries, the day's quota has run out; stop and try the next day.
@@ -246,7 +261,7 @@ These are known and planned. Please don't report them as bugs, but do tell us if
 |---|---|
 | It only knows the FAQ PDF | General questions (climate change, recycling tips, etc.) get the "couldn't find an answer" reply. Answering environment topics from general knowledge is planned. |
 | Chat history isn't saved | Refreshing the page or closing the tab loses the conversation. Saved history is planned. |
-| Per-user limits | One question at a time, 2 seconds after an answer, 6 a minute, 100 a day. Testers who need more can raise `USER_QUESTIONS_PER_DAY` in their own `.env`. |
+| Per-user limits | One question at a time, 2 seconds after an answer, 6 a minute, 30 a day (typed and spoken together). Testers can switch the daily limit off with `USER_DAILY_LIMITS=off` in their own `.env`, then `docker compose up -d --force-recreate backend`. Groq's own daily quota still applies. |
 | Saved answers | A question already answered well in the last 24 hours can come back instantly. Only exact repeats are reused; a differently worded question is answered fresh. |
 | Replies are in English | Hindi and Hinglish questions (typed or spoken) are understood, but answers come in English. Spoken Hinglish may be shown translated into English. |
 | The read-aloud voice differs by device | Read-aloud uses your device's own voice, so it sounds different on each computer or phone. There's no voice choice inside the bot yet (planned). |

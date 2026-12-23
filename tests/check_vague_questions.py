@@ -5,6 +5,12 @@ Run it against the running backend (Docker must be up), one group at a time:
     docker compose exec backend python tests/check_vague_questions.py --list
     docker compose exec backend python tests/check_vague_questions.py --models
     docker compose exec backend python tests/check_vague_questions.py --group money
+    ... --group money --label step0 --commit 82598b0
+    ... --only-failed tests/results/step0_money_20261223-1000.json
+
+--label names a run ("step0"), so tests/compare_results.py can find it and
+put two runs side by side. --only-failed asks again only the questions that
+failed in a saved run.
 
 Why groups (decided 10 Dec 2026): with openai/gpt-oss-120b one question uses
 about 7,000 tokens. Groq's free tier allows about 8,000 tokens a minute and
@@ -28,6 +34,7 @@ Edit CASES to add your own questions. For each case:
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -48,13 +55,68 @@ GROUPS = {
     "earning": "Earning and redeeming coins, pickups",
     "quiz": "Quiz, referral and the app",
     "followups": "Follow-up questions and tester tickets",
+    "longchat": "Follow-ups after a long chat (7 earlier questions)",
 }
+
+# Earlier questions and answers for the longchat group (token cut, step 3).
+# The answers are the bot's own, from the 22 Dec 2026 run.
+TURNS = {
+    "quiz": ("how many questions are in the quiz",
+             "The daily eco-quiz has 3 questions."),
+    "book": ("someone come take my trash",
+             "Tap Schedule a pickup on the Home screen (or in the Orders "
+             "tab). Then:\n- Step 1: choose your items from the categories, "
+             "mark appliances and electronics as Working or Not Working, set "
+             "the quantity and tap Continue.\n- Step 2: choose a pickup date, "
+             "a time slot and your address, add any special instructions, and "
+             "tap Confirm pickup. The booking is confirmed only when a Pickup "
+             "ID is shown."),
+    "cancel": ("cancel my booking",
+               "You can cancel a pickup until an agent is assigned: open "
+               "Orders, tap the pickup, tap Cancel booking, then Yes, cancel. "
+               "Once an agent is assigned, the pickup can no longer be "
+               "cancelled."),
+    "redeem": ("How do I redeem my karma coins?",
+               "To redeem your KarmaCoins, open the Wallet tab and tap "
+               "Redeem. Choose whether you want to redeem pickup coins or "
+               "reward coins, enter the number of coins you wish to redeem, "
+               "and then provide either your bank details (account holder "
+               "name, bank account number, IFSC code and branch name) or your "
+               "UPI ID. No KYC is required."),
+    "refer": ("how do i invite a friend",
+              "Open Refer & earn (Home > Refer now, or Profile > My network) "
+              "to see your unique referral code and share it. You both "
+              "receive 1,000 bonus KarmaCoins."),
+    "balance": ("how to check my balance?",
+                "Open the Wallet tab. It shows your total KarmaCoins XP, your "
+                "pickup coins and reward coins with their rupee value, your "
+                "Reward Streak tier, and a list of recent transactions."),
+    "app": ("Is there a KarmaVerse mobile app?",
+            "Yes, KarmaVerse has a mobile app. It is available on both "
+            "Android and iOS and can be downloaded from the Google Play Store "
+            "or the Apple App Store."),
+    "paper": ("how much does 1 kg of newspaper fetch me",
+              "Newspapers earn 120 KarmaCoins (\u20b912) per kg."),
+    "support": ("customer care number",
+                "You can contact KarmaVerse support by emailing "
+                "info@karmaverse.earth or calling +91 99071 91928."),
+}
+
+
+def chat(*names):
+    """Earlier messages, oldest first."""
+    return [
+        (role, content)
+        for name in names
+        for role, content in zip(("user", "assistant"), TURNS[name])
+    ]
+
 
 CASES = [
     # --- 1. Money and rates (M2: no AI maths, rupees only as in the PDF) ---
     {"group": "money", "q": "how much money will i get for 5.2 kg jeans",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["100", PER_KG], "not_contains": ["520", "₹52"]},
+     "contains": ["100", PER_KG, "verify the condition"], "not_contains": ["520", "₹52"]},
     {"group": "money", "q": "how much money is 500 coins",
      "expect": "answered", "routes": {"wallet"},
      "contains": ["Seedling", "Evergreen"],
@@ -68,7 +130,7 @@ CASES = [
      "expect": "answered", "routes": {"wallet"}},
     {"group": "money", "q": "how much does 1 kg of newspaper fetch me",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": [PER_KG]},
+     "contains": [PER_KG, "verify the condition"]},
     {"group": "money", "q": "mere kitne paise hain",
      "expect": "answered", "routes": {"wallet"}},
     {"group": "money", "q": "paise account mein kaise aayenge",
@@ -80,25 +142,27 @@ CASES = [
     # --- 2. Unlisted items and number words (M2) ---
     {"group": "items", "q": "coins for my old oven",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["not listed by name", "pickup agent"]},
+     "contains": ["not listed by name", "category and condition"]},
     {"group": "items", "q": "how many coins for an old dupatta",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["not listed by name", "other textiles"]},
+     "contains": ["not listed by name", "other textiles",
+                  "category and condition"]},
     {"group": "items", "q": "coins for a deep freezer",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["15,000"], "not_contains": ["not listed"]},
+     "contains": ["15,000", "verify the condition"], "not_contains": ["not listed"]},
     {"group": "items", "q": "dedh kilo jeans ke kitne paise milenge",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["100", PER_KG], "not_contains": ["150"]},
+     "contains": ["100", PER_KG, "verify the condition"],
+     "not_contains": ["150"]},
     {"group": "items", "q": "ek kg jeans ke liye kitne coins milenge",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["100", PER_KG]},
+     "contains": ["100", PER_KG, "verify the condition"]},
     {"group": "items", "q": "एक किलो जीन्स के लिए कितने कॉइन मिलेंगे",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["100", PER_KG]},
+     "contains": ["100", PER_KG, "verify the condition"]},
     {"group": "items", "q": "puma ke shoes ke kitne karma coins milenge",
      "expect": "answered", "routes": {"schedule_pickup"},
-     "contains": ["piece|pair"]},
+     "contains": ["piece|pair", "verify the condition"]},
 
     # --- 3. Off-topic and small talk ---
     # Must NOT be answered: fallback with support contact and no buttons
@@ -215,6 +279,34 @@ CASES = [
      "expect": "answered", "routes": {"wallet"}},
     {"group": "followups", "q": "how can i use my coins?",
      "expect": "answered", "routes": {"wallet"}},
+
+    # --- 7. Follow-ups after a long chat (token cut, step 3) ---
+    # "it" is the last topic
+    {"group": "longchat", "q": "how long does it last?",
+     "history": chat("book", "cancel", "redeem", "balance", "app", "support",
+                     "quiz"),
+     "expect": "answered", "routes": {"daily_quiz"},
+     "contains": ["minute|60 seconds"]},
+    # A new topic after a long chat about something else
+    {"group": "longchat", "q": "what is 1 coin worth?",
+     "history": chat("quiz", "app", "support", "refer", "paper", "book",
+                     "cancel"),
+     "expect": "answered", "routes": {"wallet"},
+     "contains": ["Seedling", "Evergreen"]},
+    # The topic is 3 questions back: still inside the last 6 messages
+    {"group": "longchat", "q": "and when do i get that bonus?",
+     "history": chat("book", "cancel", "redeem", "paper", "refer", "balance",
+                     "app"),
+     "expect": "answered", "routes": {"refer_friends"},
+     "contains": ["sign", "verif"]},
+    # The topic is 7 questions back: outside the last 6 messages. May fail
+    # once step 3 is in; it shows what is lost, it is not a must-pass.
+    {"group": "longchat",
+     "q": "going back to the first thing i asked, how long does it take?",
+     "history": chat("quiz", "book", "cancel", "redeem", "balance", "app",
+                     "support"),
+     "expect": "answered", "routes": {"daily_quiz"},
+     "contains": ["minute|60 seconds"]},
 ]
 
 
@@ -327,6 +419,27 @@ def has(answer_text, wanted):
     return any(part.lower() in answer_text for part in wanted.split("|"))
 
 
+def read_results(path):
+    """(details of the run, results) from a saved file, old or new format."""
+    saved = json.loads(Path(path).read_text(encoding="utf-8"))
+
+    if isinstance(saved, list):
+        return {}, saved
+
+    return saved, saved["results"]
+
+
+def find_results_file(name):
+    """The file as given, or by its name inside tests/results/."""
+    folder = Path(__file__).resolve().parent / "results"
+
+    for path in (Path(name), folder / Path(name.replace("\\", "/")).name):
+        if path.is_file():
+            return path
+
+    sys.exit(f"Can't find the results file {name!r}.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Ask the bot one group of test questions."
@@ -340,9 +453,36 @@ def main():
                              "test question (after switching a model)")
     parser.add_argument("--pause", type=int, default=PAUSE_SECONDS,
                         help=f"seconds between questions (default {PAUSE_SECONDS})")
+    parser.add_argument("--label", default="",
+                        help="a name for this run, for example step0")
+    parser.add_argument("--commit", default="",
+                        help="the code's commit, saved with the results")
+    parser.add_argument("--only-failed", metavar="FILE",
+                        help="ask again only the questions that failed in "
+                             "this saved results file")
     args = parser.parse_args()
 
-    if args.list or not (args.group or args.models):
+    if args.label and not re.fullmatch(r"[A-Za-z0-9.-]{1,30}", args.label):
+        sys.exit("--label: use letters, digits, dots and hyphens only "
+                 "(up to 30).")
+
+    failed_file = None
+    failed_questions = set()
+
+    if args.only_failed:
+        if args.group:
+            sys.exit("Use --group or --only-failed, not both.")
+        failed_file = find_results_file(args.only_failed)
+        failed_run, old_results = read_results(failed_file)
+        failed_questions = {item["q"] for item in old_results
+                            if not item["ok"]}
+        args.label = args.label or failed_run.get("label", "")
+        if not failed_questions:
+            print(f"No failed questions in {failed_file.name}. "
+                  "Nothing to do.")
+            return
+
+    if args.list or not (args.group or args.models or failed_file):
         print("Groups (run one at a time with --group NAME):\n")
         for name, about in GROUPS.items():
             count = sum(case["group"] == name for case in CASES)
@@ -365,7 +505,15 @@ def main():
         check_models(document_id)
         return
 
-    cases = [case for case in CASES if case["group"] == args.group]
+    if failed_file:
+        cases = [case for case in CASES if case["q"] in failed_questions]
+        if not cases:
+            sys.exit("The failed questions are no longer in the test list.")
+        # A saved file holds one group.
+        args.group = cases[0]["group"]
+        print(f"Only the failed questions of {failed_file.name}:")
+    else:
+        cases = [case for case in CASES if case["group"] == args.group]
 
     paid = sum(not case.get("free") for case in cases)
     print(f"Group {args.group}: {len(cases)} questions, "
@@ -379,7 +527,24 @@ def main():
     passed = 0
     # M4 step 2: every answer with its time and tokens is saved to
     # tests/results/ (not in git), so later runs can be compared with it.
+    # Saved again after every question, so a stopped run keeps its answers.
     saved_results = []
+    results_dir = Path(__file__).resolve().parent / "results"
+    results_dir.mkdir(exist_ok=True)
+    results_file = results_dir / (
+        (f"{args.label}_" if args.label else "")
+        + f"{args.group}_{time.strftime('%Y%m%d-%H%M%S')}.json"
+    )
+    run = {
+        "label": args.label,
+        "group": args.group,
+        "commit": args.commit,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "document_id": document_id,
+        "only_failed_of": failed_file.name if failed_file else None,
+        "questions_planned": len(cases),
+        "results": saved_results,
+    }
     total_seconds = 0.0
     total_tokens = [0, 0, 0]
 
@@ -445,6 +610,8 @@ def main():
                   f" (cached {numbers.get('tokens_cached', 0):,})"
                   f", out {numbers.get('tokens_out', 0):,}"
                   f"  |  AI calls {numbers.get('ai_calls', 0)}")
+            if numbers.get("retry_checks"):
+                print(f"      asked again because: {numbers['retry_checks']}")
             if not case.get("free"):
                 total_seconds += numbers.get("total_seconds") or 0
                 total_tokens[0] += numbers.get("tokens_in", 0)
@@ -454,12 +621,24 @@ def main():
         saved_results.append({
             "q": case["q"],
             "ok": bool(ok),
+            "problems": (
+                ([f"status {status}, expected {case['expect']}"]
+                 if not status_ok else [])
+                + (["wrong buttons or contact details"]
+                   if not routes_ok else [])
+                + [f"missing: {word}" for word in missing_words]
+                + [f"should not contain: {word}" for word in unwanted_words]
+            ),
             "status": status,
             "reason": result.get("reason"),
             "buttons": sorted(buttons),
             "answer": result.get("answer"),
             "metrics": numbers,
         })
+        results_file.write_text(
+            json.dumps(run, ensure_ascii=False, indent=1),
+            encoding="utf-8",
+        )
 
         next_case = cases[number] if number < len(cases) else None
         if next_case and not (case.get("free") and next_case.get("free")):
@@ -473,15 +652,6 @@ def main():
               f"{(total_tokens[0] + total_tokens[2]) // paid:,} tokens "
               f"({total_tokens[1] // paid:,} of them cached, free)")
 
-    results_dir = Path(__file__).resolve().parent / "results"
-    results_dir.mkdir(exist_ok=True)
-    results_file = results_dir / (
-        f"{args.group}_{time.strftime('%Y%m%d-%H%M')}.json"
-    )
-    results_file.write_text(
-        json.dumps(saved_results, ensure_ascii=False, indent=1),
-        encoding="utf-8",
-    )
     print(f"Saved to tests/results/{results_file.name}")
     print("For any failure, see why with:")
     print("  docker compose logs backend --since 15m | findstr /C:\"RAG \" "

@@ -140,7 +140,7 @@ Things to know:
 To keep the free quota fair and stop misuse, each user (each browser for now) can:
 - ask one question at a time (a second one while the first is being answered gets "Please wait for the answer to your last question.");
 - ask again 2 seconds after an answer, and at most 6 questions and 6 voice recordings a minute ("You're asking very quickly…");
-- ask up to 100 questions and 100 voice recordings a day, India time ("You've reached today's limit of questions…").
+- ask up to 30 questions a day, typed and spoken together, India time ("You've reached today's limit of questions…").
 
 The numbers can be changed in `.env` (see `.env.example`).
 
@@ -179,7 +179,7 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | `ModuleNotFoundError: No module named 'av'` or `'webrtcvad'` in the backend log | New packages aren't installed yet. Run `docker compose up -d --build`. |
 | "Please wait for the answer to your last question." | You sent a new question (or started a recording) while the bot was still answering. Wait for the answer. |
 | "You're asking very quickly. Please wait a few seconds and try again." | More than one question within 2 seconds of an answer, or more than 6 questions or recordings in a minute. Wait a moment. |
-| "You've reached today's limit of questions. Please come back tomorrow." | This browser has asked 100 questions (or made 100 recordings) today. It resets at midnight India time. For testing, raise `USER_QUESTIONS_PER_DAY` in `.env`. |
+| "You've reached today's limit of questions. Please come back tomorrow." | This browser has asked 30 questions today (typed and spoken together). It resets at midnight India time. For testing, add `USER_DAILY_LIMITS=off` to `.env`, then run `docker compose up -d --force-recreate backend`. |
 | Upload or activate replies `401` or `403` | `401`: the admin key is missing or wrong. `403`: `ADMIN_KEY` isn't set in `.env` (add it, then `docker compose up -d --force-recreate backend`). |
 | The test script says "The test routes are switched off" | Add `DEBUG_ROUTES=true` to `.env`, then `docker compose up -d --force-recreate backend`. |
 | `Invoke-RestMethod : The underlying connection was closed` right after starting | The backend is still loading. Wait 15 seconds and try again. |
@@ -202,6 +202,7 @@ How to test the bot properly, and what isn't built yet, is in [`docs/TESTING.md`
 | `frontend/app.py` | The chat screen (Streamlit) |
 | `data/navigation_routes.json` | The pages the bot's buttons can open, with their labels and paths |
 | `tests/check_vague_questions.py` | Test script that asks the bot a set of questions and reports pass or fail |
+| `tests/check_ready_answers.py` | Checks the answers sent without the AI; uses no quota |
 | `.streamlit/config.toml` | Chat screen theme settings |
 | `docker-compose.yml`, `Dockerfile`, `requirements.txt` | How Docker builds and runs the four parts |
 | `.env.example` | Template for your `.env` settings file |

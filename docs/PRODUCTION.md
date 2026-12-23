@@ -34,7 +34,7 @@ Make it from `.env.example`, never copy a laptop `.env`.
 - [ ] `QUEUE_MAX_WAIT_SECONDS`: 30 by default; a shorter wait (for example 15) means users hear "very busy" sooner instead of waiting.
 - [ ] `WEB_THREADS`: how many questions one backend works on at once (100 by default; see section 5). Re-check with the load test on the server.
 - [ ] `REDIS_URL` if the team's Redis is used instead of the bot's own.
-- [ ] The per-user limits (`USER_QUESTIONS_PER_DAY` and the others) agreed with the team.
+- [ ] The per-user limits (`USER_QUESTIONS_PER_DAY`, 30 by default, and the others) agreed with the team. `USER_DAILY_LIMITS=off` is ignored here (always on).
 - [ ] `DEBUG_ROUTES` is ignored here (always off), so it needs no line.
 
 ## 3. In front of the backend

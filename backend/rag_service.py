@@ -19,6 +19,8 @@ from backend.llm_service import (
     rewrite_settings,
 )
 from backend.answer_style import style_answer
+from backend.keyword_search import is_leftover, keyword_chunks
+from backend.ready_answers import find_ready_answer, with_contact_line
 from backend.retrieval_service import retrieve_chunks
 from backend.saved_answers import (
     find_saved_answer,
@@ -84,6 +86,12 @@ ROUTE_DESCRIPTIONS = {
 
 MAX_NAVIGATION_ACTIONS = 3
 
+# Token cut, step 3 (decided 22 Dec 2026): how much earlier chat the AI
+# gets. The rewrite needs only the recent part to know what "it" means: the
+# last 3 questions and answers. The answer call gets the rewritten,
+# stand-alone question and no earlier chat, unless the rewrite failed.
+CHAT_MESSAGES_FOR_AI = 6
+
 # Answers must be in English (M2). Hindi (Devanagari) letters in an answer
 # are logged so they show up in testing; the answer is still shown.
 HINDI_SCRIPT = re.compile(r"[\u0900-\u097F]")
@@ -132,7 +140,9 @@ CLASSIFIED_PATTERN = re.compile(
     r"|\s+is\s+classified\s+(?:as|under)\s+)",
     re.IGNORECASE,
 )
-AGENT_NOTE = "The pickup agent confirms the category at pickup."
+AGENT_NOTE = "The pickup agent confirms the category and condition at pickup."
+# Every other answer with an item's coins ends with this (23 Dec 2026).
+CONDITION_NOTE = "The pickup agent will verify the condition at pickup."
 
 
 def item_is_listed(item: str, passages: str) -> bool:
@@ -178,6 +188,44 @@ def unlisted_item(standalone_question: str, passages_text: str) -> str | None:
         return None
 
     return item
+
+
+def fix_falls_under(answer: str, missing_item: str) -> str:
+    """"An old oven falls under X and earns ..." -> "An old oven is not
+    listed by name in the KarmaVerse rates; the closest category is X, which
+    earns ...", plus the agent note (23 Dec 2026). Only for the asked-about
+    item, and only at the start of a sentence, so "the total comes under
+    1,000" is left alone."""
+    last_word = re.escape(missing_item.split()[-1])
+    match = re.search(
+        r"(?:^|(?<=[.!?\n])\s*)"
+        r"(?!(?:since|because|as|if|for|while|although|when)\b)"
+        rf"(?P<item>(?:[A-Za-z\-]+ ){{0,4}}{last_word})"
+        r"\s+(?P<verb>falls?|comes?)\s+under\s+",
+        answer,
+        re.IGNORECASE,
+    )
+
+    if not match:
+        return answer
+
+    is_or_are = "are" if match["verb"].lower() in ("fall", "come") else "is"
+    # "X and earns" reads badly after "the closest category is".
+    rest = re.sub(
+        r"^([^.,;:\n]{2,60}?) and (?=(?:earn|get|give)s?\b)",
+        r"\1, which ",
+        answer[match.end():],
+    )
+    fixed = (
+        f"{answer[:match.end('item')]} {is_or_are} not listed by name in the "
+        f"KarmaVerse rates; the closest category is {rest}"
+    )
+
+    if "confirms the category" not in fixed.lower():
+        gap = " " if fixed.rstrip().endswith((".", "!", "?")) else "\n\n"
+        fixed = f"{fixed.rstrip()}{gap}{AGENT_NOTE}"
+
+    return fixed
 
 
 def fix_classified_wording(answer: str, passages_text: str) -> str:
@@ -228,7 +276,13 @@ def numbers_in(text: str) -> set[str]:
         match.replace(",", "").rstrip(".")
         for match in NUMBER_PATTERN.findall(text or "")
     }
-MAX_SOURCE_PASSAGES = 5
+# Token cut, step 5 (22 Dec 2026): 3 passages instead of 5; 2 for each
+# question when a message holds several.
+MAX_SOURCE_PASSAGES = 3
+PASSAGES_BY_MEANING = 2
+PASSAGES_PER_QUESTION = 2
+# The waste category the rewrite adds for an item it doesn't know.
+SEARCH_HINT = re.compile(r"\s*\(search hint:\s*(?P<words>[^)]*)\)", re.IGNORECASE)
 
 # Short, casual questions score lower against document passages than
 # well-phrased ones. Grounding is still enforced afterwards: the model
@@ -375,8 +429,7 @@ Numbers and pickup rates:
   "[Item] is not listed by name in the KarmaVerse rates. The closest
   category is [other ...]: [N] KarmaCoins (₹[X]) per kg." or, for
   appliances and electronics, "... [N] KarmaCoins (₹[X]) per piece if
-  working / [N] KarmaCoins (₹[Y]) per piece if not working." Then end
-  with "The pickup agent confirms the category at pickup." Never say it
+  working / [N] KarmaCoins (₹[Y]) per piece if not working." Never say it
   "is classified as" a category. If it could belong to two categories,
   give both rates. Choosing the category is allowed; the numbers must be
   copied exactly from the passages and quoted as evidence.
@@ -399,6 +452,8 @@ Evidence:
   written, without "per kg") or join excerpts from different passages:
   use separate evidence items. Never invent source IDs, document names or
   page numbers.
+- Quote only the sentence or list lines that prove the answer, never a
+  whole passage, and don't quote the same text twice.
 - Every quote is checked word for word; one quote that isn't found
   exactly rejects the whole answer.
 - Every number in the answer (coins, rupees, days, times, counts, phone
@@ -421,10 +476,28 @@ Navigation (route_ids):
   ["refer_friends"]; earning KarmaCoins ["schedule_pickup", "daily_quiz",
   "refer_friends"]; user roles, KYC, app downloads, support contacts [].
 - Navigation descriptions are not evidence.
+- approved_navigation_options:
+[approved_navigation_options]
 
 Return JSON matching the supplied schema. An answered response has a
 nonempty answer and evidence.
 """
+
+
+def answer_instructions(routes: dict) -> str:
+    """SYSTEM_PROMPT with the list of buttons filled in.
+
+    Token cut, step 2 (Dec 2026): the list never changes between
+    questions, so it belongs here, in the part of the request that comes
+    first and is always the same. The provider can then reuse it from its
+    cache; after the question and the passages it never could.
+    """
+    options = "\n".join(
+        f"  {route_id}: {description}"
+        for route_id, description in ROUTE_DESCRIPTIONS.items()
+        if route_id in routes
+    )
+    return SYSTEM_PROMPT.replace("[approved_navigation_options]", options)
 
 
 REWRITE_PROMPT = """
@@ -631,6 +704,41 @@ def fallback(
     }
 
 
+def ready_answer_result(entry: dict, active_id: str) -> dict:
+    """The reply for a ready answer or a menu tap (token cut, step 7): the
+    FAQ text, with
+    the usual emoji and page buttons."""
+    routes = load_navigation_routes()
+    answer = with_contact_line(entry["answer"], SUPPORT_EMAIL, SUPPORT_PHONE)
+
+    if entry["buttons"] is None:
+        navigation = build_navigation(
+            [], answer, routes, question=entry["question"]
+        )
+        navigation = add_wallet_button_for_coin_values(
+            navigation, answer, routes
+        )
+    else:
+        navigation = [
+            {
+                "route_id": route_id,
+                "label": routes[route_id]["label"],
+                "url": routes[route_id]["url"],
+            }
+            for route_id in entry["buttons"]
+            if route_id in routes
+        ]
+
+    return {
+        "status": "answered",
+        "answer": style_answer(answer, entry["question"]),
+        "citations": [],
+        "navigation": navigation,
+        "active_document_id": active_id,
+        "reason": "ready_answer",
+    }
+
+
 def rewrite_followup(
     question: str,
     history: list[dict],
@@ -658,6 +766,8 @@ def rewrite_followup(
             "Rewrite settings problem, using the main model: %s", error
         )
         rewrite = None
+
+    metrics.note_history("rewrite", history)
 
     # First questions and follow-ups use the same normalization step.
     try:
@@ -784,10 +894,12 @@ def build_navigation(
     # answer itself mentions. Either way, keep only buttons the question
     # is about (no Store button for "App Store", no quiz button for
     # "KYC isn't needed for the quiz").
+    # If none of the model's choices fits the question (it picked the
+    # wallet for "when do I get the bonus for inviting a friend?"), the
+    # destinations the answer mentions are tried as well (23 Dec 2026).
     candidates = routes_relevant_to(
-        question,
-        list(route_ids) or routes_mentioned_in(answer),
-    )
+        question, list(route_ids)
+    ) or routes_relevant_to(question, routes_mentioned_in(answer))
 
     navigation = []
     seen = set()
@@ -859,6 +971,63 @@ def rate_without_unit(answer: str) -> bool:
     return False
 
 
+# An item's coins: "100 KarmaCoins (₹10) per kg", "2,000 KarmaCoins per
+# piece", "15,000 KarmaCoins (₹1,500) per piece if working".
+ITEM_COINS = re.compile(
+    r"\d[^.!?\n]*\b(?:per|a|an|each)\s+(?:\w+\s+)?"
+    r"(?:kg|kilo|kilogram|piece|pair)s?\b"
+    # With an amount, or "mark them as Working" in the booking steps counts.
+    r"|\bworking\b[^\n]*(?:\d\s*(?:karma\s*)?coins?\b|₹)"
+    r"|(?:\d\s*(?:karma\s*)?coins?\b|₹)[^\n]*\bworking\b",
+    re.IGNORECASE,
+)
+# The minimum pickup amount is explained with a newspaper rate.
+MINIMUM_AMOUNT = re.compile(
+    r"\bat\s+least\s+1,000\b|\bminimum\s+(?:pickup|amount|value|order)\b",
+    re.IGNORECASE,
+)
+# The model's own version of the line, so it is never there twice.
+AGENT_SENTENCE = re.compile(
+    r"[ \t]*(?:The|A|Our)\s+(?:pickup\s+)?agent\s+(?:will\s+)?"
+    r"(?:confirm|verif|check)\w*\b[^.!?\n]*[.!?]",
+    re.IGNORECASE,
+)
+
+
+def add_agent_note(answer: str) -> str:
+    """Answers about an item's coins end with one line about the pickup
+    agent (decided by Anikait, 23 Dec 2026). Written by code, so it is
+    always there, in the same words, and costs no tokens."""
+    if "not listed by name" in answer.lower():
+        note = AGENT_NOTE
+    elif ITEM_COINS.search(answer) and not MINIMUM_AMOUNT.search(answer):
+        note = CONDITION_NOTE
+    else:
+        return answer
+
+    answer = AGENT_SENTENCE.sub("", answer).rstrip()
+    last_line = answer.rsplit("\n", 1)[-1].lstrip()
+
+    if last_line.startswith("- "):
+        return f"{answer}\n\n{note}"
+
+    if answer and answer[-1] not in ".!?":
+        answer = f"{answer}."
+
+    return f"{answer} {note}"
+
+
+def names_category(answer: str, standalone_question: str) -> bool:
+    """True when the answer says which waste category it used, in any
+    words ("is counted as other textiles", "Other large appliances earn")."""
+    hint = SEARCH_HINT.search(standalone_question or "")
+
+    return bool(
+        re.search(r"\bother\s+[a-z]{3,}|\bcategor", answer, re.IGNORECASE)
+        or (hint and hint.group("words").strip().lower() in answer.lower())
+    )
+
+
 def add_pickup_button_for_rates(
     navigation: list[dict],
     answer: str,
@@ -923,9 +1092,35 @@ TRAILING_UNIT = re.compile(
 )
 
 
+# The model sometimes joins two exact sentences of one passage with "..."
+# (comparable_text turns the single character into three dots too).
+SKIPPED_TEXT = re.compile(r"\s*(?:\[\s*\.{3,}\s*\]|\.{3,})\s*")
+
+
+def joined_quote_found_in(quote: str, passage_text: str) -> bool:
+    """A quote with "..." in it: every part must be in the passage word for
+    word, in the same order (token cut, step 1, Dec 2026). The model may
+    give the same parts as separate quotes, so this is as strict."""
+    if not SKIPPED_TEXT.search(quote):
+        return False
+
+    parts = [part for part in SKIPPED_TEXT.split(quote) if part]
+    position = 0
+
+    for part in parts:
+        found = passage_text.find(part, position)
+
+        if len(part) < 10 or found < 0:
+            return False
+
+        position = found + len(part)
+
+    return bool(parts)
+
+
 def quote_found_in(quote: str, passage_text: str) -> bool:
     """quote and passage_text are both in comparable_text form."""
-    if quote in passage_text:
+    if quote in passage_text or joined_quote_found_in(quote, passage_text):
         return True
 
     match = TRAILING_UNIT.search(quote)
@@ -1064,6 +1259,19 @@ def build_citations(
     return citations
 
 
+# Asking what the pickup itself costs. "How much does the waste pickup cost?"
+# can miss the FAQ page that says it is free (seen 22 Dec 2026), so that
+# wording is searched too. No AI call. Questions about coins are left out:
+# there "free" and "pay" mean something else.
+PICKUP_COST = re.compile(
+    r"^(?=.*\bpick-?\s?ups?\b)"
+    r"(?=.*\b(?:costs?|prices?|charges?|charged|fees?|pay|paid|free)\b)"
+    r"(?!.*\bcoins?\b)(?!.*karmacoin)",
+    re.IGNORECASE | re.DOTALL,
+)
+PICKUP_COST_SEARCH = "Is the waste pickup free?"
+
+
 def split_questions(text: str) -> list[str]:
     """ "How do I X? How do I Y?" -> ["How do I X?", "How do I Y?"] """
     parts = [
@@ -1076,37 +1284,41 @@ def split_questions(text: str) -> list[str]:
 
 
 def retrieve_for_questions(
-    questions: list[str],
-    reserve_per_question: int = 2,
-    limit: int = MAX_SOURCE_PASSAGES,
+    standalone_question: str,
+    question: str,
 ) -> dict:
-    """Search with each phrasing and keep each chunk's best score.
+    """The FAQ passages for the answer call (token cut, step 5, Dec 2026).
 
-    The rewritten question matches the document's vocabulary; the
-    original wording catches cases where the rewrite drifted. For a
-    message with several questions, each question also searches on its
-    own and keeps its best passages, so one topic can't push out the
-    other.
+    Two searches work together: by meaning (Qdrant) and by exact words
+    (backend/keyword_search.py). One question gets the best 2 by meaning
+    and the best 1 by keywords; several questions in one message get the
+    best of each kind per question. If keywords add nothing new, the next
+    best by meaning takes the place.
+
+    The rewritten question matches the document's vocabulary; the user's
+    own wording is searched too, in case the rewrite drifted.
     """
-    unique_questions = []
+    hint = SEARCH_HINT.search(standalone_question)
+    parts = split_questions(SEARCH_HINT.sub("", standalone_question))
+    several = len(parts) > 1
+    cost_search = (
+        PICKUP_COST_SEARCH
+        if not several and PICKUP_COST.search(standalone_question)
+        else None
+    )
 
-    for item in questions:
-        cleaned = item.strip()
+    searches = {}
+    for text in (
+        *(parts if several else ()),
+        standalone_question,
+        question,
+        *((cost_search,) if cost_search else ()),
+    ):
+        if text.strip().lower() not in searches:
+            searches[text.strip().lower()] = retrieve_chunks(text)
 
-        if cleaned and cleaned.lower() not in {
-            existing.lower() for existing in unique_questions
-        }:
-            unique_questions.append(cleaned)
-
-    results = [
-        retrieve_chunks(item)
-        for item in unique_questions
-    ]
-
-    active_ids = {
-        result["active_document_id"]
-        for result in results
-    }
+    results = list(searches.values())
+    active_ids = {result["active_document_id"] for result in results}
 
     if len(active_ids) != 1:
         # The active document changed between searches.
@@ -1116,56 +1328,85 @@ def retrieve_for_questions(
             "chunks": [],
         }
 
-    best = {}
+    active_id = active_ids.pop()
 
-    for result in results:
-        for chunk in result["chunks"]:
-            current = best.get(chunk["chunk_id"])
+    def by_meaning(*found: dict) -> list[dict]:
+        best = {}
 
-            if current is None or chunk["score"] > current["score"]:
-                best[chunk["chunk_id"]] = chunk
+        for result in found:
+            for chunk in result["chunks"]:
+                current = best.get(chunk["chunk_id"])
 
+                if not is_leftover(chunk) and (
+                    current is None or chunk["score"] > current["score"]
+                ):
+                    best[chunk["chunk_id"]] = chunk
+
+        return sorted(
+            best.values(), key=lambda item: item["score"], reverse=True
+        )
+
+    everything = by_meaning(*results)
+
+    if not everything:
+        return {
+            "status": results[0]["status"],
+            "active_document_id": active_id,
+            "chunks": [],
+        }
+
+    known = {chunk["chunk_id"]: chunk for chunk in everything}
     chosen = {}
 
-    # First, each search's own top passages.
-    for result in results:
-        top = sorted(
-            result["chunks"],
-            key=lambda item: item["score"],
-            reverse=True,
-        )[:reserve_per_question]
+    def by_keywords(text: str) -> list[dict]:
+        # Marked, so a low meaning score doesn't drop them later.
+        return [
+            {**known.get(chunk["chunk_id"], chunk), "by_keywords": True}
+            for chunk in keyword_chunks(text, active_id)
+        ]
 
-        for chunk in top:
-            if len(chosen) < limit:
-                chosen[chunk["chunk_id"]] = best[chunk["chunk_id"]]
+    def take(chunks: list[dict], up_to: int) -> None:
+        for chunk in chunks:
+            if len(chosen) >= up_to:
+                return
+            if chunk.get("by_keywords") and chunk["chunk_id"] in chosen:
+                chosen[chunk["chunk_id"]] = chunk
 
-    # Then fill the remaining places with the best of the rest.
-    for chunk in sorted(
-        best.values(),
-        key=lambda item: item["score"],
-        reverse=True,
-    ):
-        if len(chosen) >= limit:
-            break
+            chosen.setdefault(chunk["chunk_id"], chunk)
 
-        chosen.setdefault(chunk["chunk_id"], chunk)
+    if several:
+        for part in parts:
+            take(by_meaning(searches[part.lower()])[:1], len(chosen) + 1)
+            take(by_keywords(part), len(chosen) + 1)
 
-    chunks = sorted(
-        chosen.values(),
-        key=lambda item: item["score"],
-        reverse=True,
-    )
+        limit = PASSAGES_PER_QUESTION * len(parts)
+    else:
+        if cost_search:
+            take(by_meaning(searches[cost_search.lower()])[:1], 1)
 
-    statuses = {result["status"] for result in results}
+        take(everything, PASSAGES_BY_MEANING)
+
+        # The hint names the waste category, so its page is the one to add.
+        # Otherwise: the best page that isn't chosen yet.
+        if hint:
+            take(
+                by_keywords(hint.group("words"))[:1],
+                len(chosen) + 1,
+            )
+        else:
+            take(
+                by_keywords(standalone_question),
+                len(chosen) + 1,
+            )
+
+        limit = MAX_SOURCE_PASSAGES
+
+    take(everything, limit)
 
     return {
-        "status": (
-            "candidates_found"
-            if chunks
-            else next(iter(statuses))
-        ),
-        "active_document_id": active_ids.pop(),
-        "chunks": chunks,
+        "status": "candidates_found",
+        "active_document_id": active_id,
+        "chunks": list(chosen.values()),
     }
 
 
@@ -1262,7 +1503,7 @@ def _answer_from_active_pdf(
     usable_history = []
 
     if history_document_id == current_document_id:
-        usable_history = list(history or [])[-20:]
+        usable_history = list(history or [])[-CHAT_MESSAGES_FOR_AI:]
 
     while (
         usable_history
@@ -1279,6 +1520,14 @@ def _answer_from_active_pdf(
     first_question = not usable_history
     level_1_text = tidy_question(question)
 
+    # Token cut, step 7: the first question in a chat clearly matches a FAQ
+    # question, so its answer is sent from the PDF. No Groq call at all.
+    if reuse_allowed and first_question:
+        entry = find_ready_answer(question, current_document_id)
+
+        if entry:
+            return ready_answer_result(entry, current_document_id)
+
     # Level 1: the first question in a chat, asked word for word before.
     # No Groq call at all.
     if reuse_allowed and first_question:
@@ -1286,6 +1535,10 @@ def _answer_from_active_pdf(
 
         if saved:
             return saved
+
+    # Only used when the rewrite fails: without a stand-alone question, the
+    # answer call has to work out "it" and "them" from the chat itself.
+    answer_history = []
 
     try:
         standalone_question = rewrite_followup(
@@ -1297,6 +1550,7 @@ def _answer_from_active_pdf(
         # user's own words instead.
         logger.warning("Rewrite skipped: %s", error)
         standalone_question = question
+        answer_history = usable_history
 
     # Not a KarmaVerse question (for example TV dialogue picked up by the
     # mic): the fallback reply, with no search and no answer call.
@@ -1328,18 +1582,10 @@ def _answer_from_active_pdf(
 
             return saved
 
-    sub_questions = split_questions(standalone_question)
+    metrics.note_resolved_question(standalone_question)
 
     with metrics.stage("search"):
-        retrieval = retrieve_for_questions(
-            (sub_questions if len(sub_questions) > 1 else [])
-            + [standalone_question, question],
-            limit=(
-                MAX_SOURCE_PASSAGES + 1
-                if len(sub_questions) > 1
-                else MAX_SOURCE_PASSAGES
-            ),
-        )
+        retrieval = retrieve_for_questions(standalone_question, question)
 
     active_id = retrieval["active_document_id"]
     minimum_score = minimum_relevance_score()
@@ -1371,13 +1617,16 @@ def _answer_from_active_pdf(
             active_id,
         )
 
+    # A passage chosen by keywords has no meaning score, or a low one. It is
+    # kept when at least one passage is close enough in meaning; without
+    # that, the question is most likely not about KarmaVerse.
     chunks = [
         chunk
         for chunk in retrieval["chunks"]
-        if chunk["score"] >= minimum_score
+        if chunk.get("by_keywords") or chunk["score"] >= minimum_score
     ]
 
-    if not chunks:
+    if not any((chunk["score"] or 0) >= minimum_score for chunk in chunks):
         return fallback(
             "low_relevance",
             active_id,
@@ -1403,23 +1652,17 @@ def _answer_from_active_pdf(
 
     routes = load_navigation_routes()
 
-    approved_navigation_options = [
-        {
-            "route_id": route_id,
-            "description": description,
-        }
-        for route_id, description
-        in ROUTE_DESCRIPTIONS.items()
-        if route_id in routes
-    ]
+    instructions = answer_instructions(routes)
 
     answer_payload = {
         "question": hide_amounts(question),
         "resolved_question": hide_amounts(standalone_question),
-        "recent_conversation": usable_history,
+        "recent_conversation": answer_history,
         "source_passages": source_passages,
-        "approved_navigation_options": approved_navigation_options,
     }
+
+    metrics.note_history("answer", answer_history)
+    metrics.note_passages(chunks)
 
     # Numbers the answer may contain: those in the question and the PDF
     # passages. Anything else means the model calculated (not allowed).
@@ -1436,12 +1679,13 @@ def _answer_from_active_pdf(
 
     try:
         generated = call_structured(
-            SYSTEM_PROMPT,
+            instructions,
             answer_payload,
             GeneratedAnswer,
             "grounded_pdf_answer",
         )
 
+        metrics.note_evidence([item.quote for item in generated.evidence])
         answered = generated.status == "answered"
 
         calculated = (
@@ -1466,6 +1710,36 @@ def _answer_from_active_pdf(
             and missing_item is not None
             and "not listed by name" not in generated.answer.lower()
         )
+
+        # Token cut, step 1 (Dec 2026): when the answer names the category
+        # ("is classified under other textiles"), fix_classified_wording
+        # below turns it into "is not listed by name ... closest category",
+        # so it isn't worth asking the model again. "Falls under" and "comes
+        # under" are turned into the same wording here (23 Dec 2026).
+        if not_told_unlisted:
+            generated.answer = fix_falls_under(
+                generated.answer.strip(), missing_item
+            )
+
+        if not_told_unlisted and "not listed by name" in fix_classified_wording(
+            generated.answer, passages_text
+        ).lower():
+            logger.warning(
+                "Answer didn't say %r is not listed by name; fixed in code",
+                missing_item,
+            )
+            not_told_unlisted = False
+
+        # Any other wording that names the category is fine too: the code
+        # adds "is not listed by name" itself further down (23 Dec 2026).
+        if not_told_unlisted and names_category(
+            generated.answer, standalone_question
+        ):
+            logger.warning(
+                "Answer didn't say %r is not listed by name; added in code",
+                missing_item,
+            )
+            not_told_unlisted = False
 
         # The model sometimes multiplies anyway (for example 5.2 kg x 100),
         # or copies a bare rate line without "per kg". Ask once more with a
@@ -1537,14 +1811,30 @@ def _answer_from_active_pdf(
                 f'"{missing_item}" is not named in source_passages. Use the '
                 f'template: "{missing_item[:1].upper()}{missing_item[1:]} is '
                 "not listed by name in the KarmaVerse rates. The closest "
-                'category is [other ...]: [rate]. The pickup agent confirms '
-                'the category at pickup."'
+                'category is [other ...]: [rate]."'
             )
 
         if corrections:
+            metrics.note_retry(
+                {
+                    name: found
+                    for name, found in (
+                        ("calculated_number", sorted(calculated)),
+                        ("rate_without_unit", no_unit),
+                        ("quote_not_found", unmatched_quotes),
+                        ("number_not_in_quote", sorted(unproven_numbers)),
+                        (
+                            "unlisted_item_not_said",
+                            missing_item if not_told_unlisted else None,
+                        ),
+                    )
+                    if found
+                },
+                generated.answer,
+            )
             answer_payload["correction"] = " ".join(corrections)
             generated = call_structured(
-                SYSTEM_PROMPT,
+                instructions,
                 answer_payload,
                 GeneratedAnswer,
                 "grounded_pdf_answer",
@@ -1674,6 +1964,8 @@ def _answer_from_active_pdf(
             "resolved_question=%r",
             standalone_question,
         )
+
+    answer = add_agent_note(answer)
 
     # A friendly finishing touch (topic emoji, tier medals). Done last,
     # after every check, so it never affects what was verified.

@@ -56,6 +56,7 @@ RULES_VERSION = "1"
 BACKEND = Path(__file__).resolve().parent
 FINGERPRINT_FILES = (
     BACKEND / "rag_service.py",
+    BACKEND / "keyword_search.py",
     BACKEND / "answer_style.py",
     BACKEND / "saved_answers.py",
     BACKEND.parent / "data" / "navigation_routes.json",
@@ -224,7 +225,15 @@ def clear_saved_answers() -> None:
 
 def saved_answer_stats() -> dict:
     day = today()
-    names = ("saved_level_1", "saved_level_2", "reused_level_1", "reused_level_2")
+    names = (
+        "saved_level_1",
+        "saved_level_2",
+        "reused_level_1",
+        "reused_level_2",
+        # Sent from the FAQ without the AI (backend/ready_answers.py).
+        "ready_answer",
+        "menu_tap",
+    )
 
     return {
         "date": day,

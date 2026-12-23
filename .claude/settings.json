@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Bash(git push *)",
+      "PowerShell(git push *)",
+      "Bash(git reset --hard *)",
+      "PowerShell(git reset --hard *)",
+      "Bash(git clean *)",
+      "PowerShell(git clean *)",
+      "Bash(docker compose config *)",
+      "PowerShell(docker compose config *)"
+    ],
+    "ask": [
+      "Bash(git add *)",
+      "PowerShell(git add *)",
+      "Bash(git commit *)",
+      "PowerShell(git commit *)",
+      "Bash(docker compose exec *)",
+      "PowerShell(docker compose exec *)",
+      "Bash(docker compose down *)",
+      "PowerShell(docker compose down *)"
+    ]
+  }
+}
